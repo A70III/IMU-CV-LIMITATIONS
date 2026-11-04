@@ -76,7 +76,8 @@
 <div class="config">
   <label for="hz">nominal rate</label>
   <input id="hz" type="number" min="1" max="2000" step="1" value="200">
-  <span>Hz (static, scales the chart time axis)</span>
+  <span>Hz — display only: scales the chart time axis and the "% of nominal"
+        column. The units stream at their own fixed rate.</span>
 </div>
 <div id="grid" class="grid"></div>
 <div id="wait" class="wait">Waiting for a unit — press its button to wake it.</div>
@@ -91,7 +92,8 @@ const hzInput = document.getElementById('hz');
 
 const FIELDS = [
   ['acc [g]', 'acc'], ['|acc|', 'amag'], ['gyro [°/s]', 'gyro'],
-  ['quat w x y z', 'quat'], ['measured rate', 'rate'], ['samples', 'samples'],
+  ['quat w x y z', 'quat'], ['measured rate', 'rate'],
+  ['% of nominal', 'devi'], ['samples', 'samples'],
   ['lost packets', 'lost'], ['link drops', 'drops'],
 ];
 const DEV_FIELDS = [
@@ -118,6 +120,17 @@ function applyHz() {
 const savedHz = storedHz();
 if (savedHz) hzInput.value = savedHz;
 hzInput.addEventListener('input', applyHz);
+
+// Seed the field from the server (--hz on the command line) unless the browser
+// already remembers a value. Without this the CLI flag only reached /config and
+// nothing in the UI used it.
+fetch('/config')
+  .then((r) => r.json())
+  .then((cfg) => {
+    if (!savedHz && cfg.nominal_hz > 0) hzInput.value = cfg.nominal_hz;
+    for (const card of cards.values()) draw(card);
+  })
+  .catch(() => {});
 
 // ---- cards ---------------------------------------------------------------
 function kv(rows) {
@@ -191,7 +204,10 @@ function draw(card) {
   }
 
   const span = card.el.querySelector('.span-label');
-  span.textContent = `${windowSec.toFixed(2)} s @ ${hz} Hz`;
+  const measured = card.lastRate ?? 0;
+  span.textContent = measured > 0
+    ? `${windowSec.toFixed(2)} s @ ${hz} Hz nominal (measured ${measured.toFixed(0)} Hz)`
+    : `${windowSec.toFixed(2)} s @ ${hz} Hz nominal`;
 }
 
 const fmt = (v, d = 2) => (v >= 0 ? ' ' : '') + v.toFixed(d);
@@ -218,7 +234,12 @@ function render(snap) {
     setField(el, 'amag', Math.hypot(ax, ay, az).toFixed(3) + ' g');
     setField(el, 'gyro', u.gyro.map(v => fmt(v, 1)).join(', '));
     setField(el, 'quat', u.quat.map(v => v.toFixed(3)).join(' '));
+    card.lastRate = u.rate;
     setField(el, 'rate', `${u.rate.toFixed(1)} Hz`);
+    const devi = el.querySelector('[data-f="devi"]');
+    const pct = (u.rate / nominalHz()) * 100;
+    devi.textContent = `${pct.toFixed(0)} %`;
+    devi.classList.toggle('drop-hot', pct < 80);
     setField(el, 'samples', u.samples);
     setField(el, 'lost', u.lost);
     const drops = el.querySelector('[data-f="drops"]');
@@ -262,7 +283,8 @@ function render(snap) {
   const drops = snap.units.reduce((a, u) => a + u.drops, 0);
   statusEl.className = live ? 'live' : 'down';
   statusEl.textContent = live
-    ? `${live}/${snap.units.length} streaming · ${drops} link drop(s) · up ${snap.uptime_s}s`
+    ? `${live}/${snap.units.length} streaming @ ${nominalHz()} Hz nominal · `
+      + `${drops} link drop(s) · up ${snap.uptime_s}s`
     : `no live data · ${drops} link drop(s) — press a unit's button`;
 }
 

@@ -225,8 +225,23 @@ orphe.client._backend.get_rssi()   # CoreBluetooth ทำได้, BlueZ ไม
 ### static hertz
 
 ช่อง **nominal rate** ในหัวเว็บเป็นค่าคงที่ที่คนตั้งเอง (default 200 Hz, เก็บใน `localStorage`)
-ใช้สเกลแกนเวลาของกราฟ + เป็นตัวเทียบกับ rate ที่วัดได้จริง — **ไม่เปลี่ยนอัตราที่เครื่องส่ง**
-สั่งจาก CLI ด้วย `--hz` ได้ และหน้าเว็บอ่านผ่าน `/config`
+สั่งจาก CLI ด้วย `--hz` แล้วหน้าเว็บอ่านผ่าน `/config` (ถ้า browser ยังไม่เคยจำค่า)
+
+**มันมีผลกับอะไร (ชัดๆ):**
+
+| มีผล | ไม่มีผล |
+|---|---|
+| สเกลแกนเวลาของกราฟ (window = `HISTORY / hz` วินาที) | ❌ ไม่เปลี่ยนอัตราที่เครื่องส่ง |
+| คอลัมน์ `% of nominal` = `measured / nominal` | ❌ ไม่เปลี่ยน rate ที่วัดได้ |
+| ข้อความใต้กราฟ `0.75 s @ 200 Hz nominal (measured 195 Hz)` | ❌ ไม่ได้ส่งค่าอะไรลง BLE |
+
+**ทำไมตั้งอัตราที่เครื่องไม่ได้:** บล็อก device information ที่เขียนได้มีแค่
+`lr, led, auto_run, log_high, log_low, acc_range, gyro_range` — **ไม่มีฟิลด์ sample rate**
+อัตราส่งถูกฟิกซ์จาก firmware (v3 = 4 samples/packet ที่ ~50 packets/s ≈ 200 Hz,
+v2 = type 40 ≈ 50 Hz) เลือกได้แค่ว่าจะ parse แบบไหน ไม่ใช่สั่งให้ส่งช้าลง
+
+ถ้าอยากให้ค่านี้ "มีผลจริง" ต้องเอาไปใช้เป็น `dt` คงที่ในการคำนวณต่อ (เช่น integrate acc → velocity)
+แทนการใช้ timestamp จริง — ยังไม่ได้ทำ
 
 เปิด `http://127.0.0.1:8765/` — แต่ละเครื่องมี cards แยก แสดง acc (g) / |acc| / gyro (°/s) / quat (w x y z) / rate / samples / lost พร้อมกราฟ acc xyz ย้อนหลัง 150 จุด
 
