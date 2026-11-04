@@ -21,6 +21,7 @@ Live code. Everything here is expected to run.
 | `connect_two_devices.py` | discover both ORPHE units, connect them concurrently, identify each one |
 | `live_dashboard.py` | local web dashboard server — streams both units' acc / gyro / quat plus device info (SSE, stdlib only) |
 | `dashboard.html` | the dashboard page itself; edit and reload, no restart |
+| `record_session.py` | record both units and resample them onto a camera-fps grid (for IMU+video work) |
 
 ### `legacy/`
 A copy of the upstream [ORPHE-CORE-visdata](https://github.com/Raririn01/ORPHE-CORE-visdata)
@@ -50,6 +51,7 @@ python3 -m venv .venv
 
 .venv/bin/python active/connect_two_devices.py --identify
 .venv/bin/python active/live_dashboard.py          # live web view on http://127.0.0.1:8765/
+.venv/bin/python active/record_session.py --fps 30 --seconds 10   # record at camera fps
 ```
 
 Run from the repository root. Wake both units (press the button) before scanning —

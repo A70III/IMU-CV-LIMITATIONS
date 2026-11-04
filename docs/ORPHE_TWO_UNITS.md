@@ -267,3 +267,70 @@ v2 = type 40 ≈ 50 Hz) เลือกได้แค่ว่าจะ parse �
 2. **สแกนระหว่างสตรีมอยู่จะแย่งอากาศ** — rssi ตกลงถึง -75..-93 dBm และ connect timeout ทั้งคู่ ควรกดปุ่มปลุกแล้วเว้นระยะก่อนลองใหม่
 3. **`BleakError: Service Discovery has not been performed yet`** = ลิงก์หลุดหลัง `connect()` (bleak เคลียร์ service cache ตอน disconnect) → ต้อง retry การอ่าน device information ไม่ใช่ตีความว่าโค้ดผิด
 4. dashboard ไม่ปิดตัวเองเมื่อเครื่องหลุด — มี manager task ต่อกลับทุก 4 วิ และหน้าเว็บโชว์สถานะ `link down` / `no data` ให้เห็น
+
+
+---
+
+## 9. บันทึกข้อมูลให้ตรง fps ของกล้อง (`active/record_session.py`)
+
+### ปัญหาที่ต้องแก้
+
+เครื่องส่งที่อัตราคงที่ของมันเอง (**~200 Hz**: 4 samples ต่อ BLE packet, ~50 packet/s)
+และ **ไม่มีฟิลด์ rate ให้เขียนลง device information** → สั่งให้ส่ง 30 Hz ไม่ได้
+
+ดังนั้น "เก็บให้ได้ Hz เท่ากับ fps กล้อง" = **resample ฝั่งเรา**:
+
+```
+raw ~200 Hz  ->  fit นาฬิกา (ลบ jitter ของ BLE)  ->  กริด fps เดียว  ->  1 แถว = 1 เฟรมวิดีโอ
+```
+
+### เวลาสองตัวที่ต้องประสาน
+
+| นาฬิกา | ข้อดี | ข้อเสีย |
+|---|---|---|
+| **device** (`AccData.timestamp`, epoch ms จาก H:M:S + ตัวนับ 1 ms) | ระยะห่างสม่ำเสมอ | เป็นของแต่ละเครื่อง 2 เครื่องไม่ใช้ร่วมกัน |
+| **host** (`time.monotonic()` ตอนข้อมูลมาถึง) | ใช้ร่วมกันทั้งสองเครื่อง | jitter แรง — packet มาทีละก้อนทุก ~20 ms |
+
+ใช้ทางเดียวไม่พอ จึง **fit เส้นตรง host_ms ≈ a·seq + b ต่อเครื่อง** (least squares)
+→ ได้คาบsampling จริง + เวลาที่ต่อเนื่องลบ jitter และทั้งสองเครื่องอยู่บนไทม์ไลน์เดียวกัน
+รายงาน **residual RMS** ไว้ด้วย: ถ้าสูง แปลว่าลิงก์มาช้า ข้อมูลนั้นคุณภาพลด
+
+### ค่าที่วัดได้จริง (UNIT 1, 4-6 วินาที)
+
+| รอบ | samples | คาบที่ fit | อัตราจริง | residual RMS | เฟรมที่เติมได้ |
+|---|---|---|---|---|---|
+| 30 fps, 6 s | 1204 | 4.974 ms | 201.1 Hz | 11.9 ms | 180/180 (100%) |
+| 60 fps, 4 s | 800 | 5.003 ms | 199.9 Hz | 15.1 ms | 240/240 (100%) |
+
+**ข้อสังเกตสำคัญ:** อัตราจริงไม่ใช่ 200.0 Hz เป๊ะ (199.9–201.1) — oscillator ของเครื่องคลาดเคลื่อน
+จึงต้องใช้คาบจาก fit ไม่ใช่ค่าคงที่ 200 ในหัวเว็บ (ค่านั้นเป็นแค่ตัวแสดงผล)
+
+### ไฟล์ที่ได้
+
+```
+recordings/<YYYYmmdd-HHMMSS>/
+    meta.json              fps, ช่วงเวลา wall clock, units, LR, battery, ranges
+    unit_1_raw.csv         ทุก sample: seq, sample_in_packet, device_ms, host_ms, acc, gyro, quat
+    unit_2_raw.csv
+    unit_1_30fps.csv       1 แถว/เฟรม: frame, t_rel_s, host_ms, device_ms, src_seq, ...
+    unit_2_30fps.csv
+    resample_30fps.json    coverage ต่อเครื่อง
+```
+
+- กริดเป็น **union** ไม่ใช่ intersection: ถ้าเครื่องหนึ่งตายกลางทาง เครื่องที่เหลือยังได้วิดีโอเต็มความยาว
+  ส่วนเครื่องที่ขาดจะกลายเป็นเฟรมว่าง (NaN) + เตือนว่า coverage < 90%
+- เครื่องที่ได้ sample < 10 จะถูกคัดออกพร้อมข้อความ (ไม่ทำให้กริดพัง)
+- `--resample-only <session>` = สร้างกริดใหม่จาก raw เดิมด้วย fps อื่น ไม่ต้องต่อเครื่องใหม่
+
+### sync กับวิดีโอ iPhone (แผนต่อไป)
+
+- `--sync-flash` → กระพริบ LED ทั้งสองเครื่อง 3 ครั้งก่อนเริ่มบันทึก → เห็นในวิดีโอ ใช้เป็นจุดตัด sync
+- `meta.json` มี `wall_clock_start/end` ของ host → ใช้จับคู่กับเวลาเริ่มอัดวิดีโอ
+- การกดถ่ายจาก iPhone ยังไม่ได้ทำ (แผนต่อไป) — ตอนนี้ต้องเริ่มทั้งสองฝั่งด้วยมือ
+
+### ข้อจำกัดที่รู้อยู่
+
+- resample เป็น **nearest-neighbour** (ไม่ interpolate) และ `--tolerance 0.5` เฟรม
+  → ที่ 120 fps ขึ้นไปกับลิงก์ jitter สูง จะเริ่มมีเฟรมว่าง
+- ยังไม่มี sub-frame interpolation / ไม่มี hardware time-sync ระหว่างสองเครื่อง
+- `device_ms` ของ frame v2 (type 40) เป็นตัวนับ ไม่ใช่ epoch — ไฟล์นี้ตั้งสมมติฐาน v3

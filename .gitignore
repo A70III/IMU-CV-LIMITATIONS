@@ -27,3 +27,6 @@ orphe_devices.json
 *.csv
 *.log
 !legacy/Data/**
+
+# recorded sessions (raw + resampled CSV)
+recordings/
