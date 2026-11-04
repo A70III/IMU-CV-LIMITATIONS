@@ -367,3 +367,55 @@ recordings/<YYYYmmdd-HHMMSS>/
   → ที่ 120 fps ขึ้นไปกับลิงก์ที่หลุด packet จะเริ่มมีเฟรมว่าง
 - ยังไม่มี sub-frame interpolation / ไม่มี hardware time-sync ระหว่างสองเครื่อง
 - `device_ms` ของ frame v2 (type 40) เป็นตัวนับ ไม่ใช่ epoch — ไฟล์นี้ตั้งสมมติฐาน v3
+
+
+---
+
+## 10. ต่อกล้องมือถือ (iPhone 13) เข้ากับ Mac
+
+### สถานะ: **ได้** — iPhone ถูกมองเป็นกล้องแล้ว แต่ได้ **30 fps**
+
+```
+$ system_profiler SPCameraDataType
+    L {II} S Camera:   Model ID: iPhone14,5     ← iPhone 13 (Continuity Camera)
+    FaceTime HD Camera                         ← กล้องในตัวเครื่อง
+
+$ AVFoundation เผย format ของ iPhone
+    1920x1080@1-60 , 1920x1440@1-60 , 1280x720@1-60 , 640x480@1-60
+```
+
+### ผลวัดจริง — ตัวเลขไม่ตรงกับที่ format โฆษณา
+
+| วิธี | ได้จริง |
+|---|---|
+| `cv2.VideoCapture(0)` + `CAP_PROP_FPS=60` | **30.3 fps** (OpenCV ไม่ยอมเปลี่ยน format, ยังรายงาน 1920x1080@30) |
+| AVFoundation: `setActiveFormat` 1080p60 + `setActiveVideoMin/MaxFrameDuration(1/60)` | **21.7 fps** (PTS deltas 33.33 ms, มี 16.67 ms แทรก) |
+| AVFoundation ไม่ set preset (default High) + format 1080p60 | **30.7 fps**, interval median 33.33 ms |
+
+`activeVideoMinFrameDuration` รายงาน `1/60` ตามที่สั่ง แต่ **PTS ของเฟรมจริงห่าง 33.33 ms**
+→ ลิงก์ Continuity Camera ส่งมา 30 fps (iPhone ไม่ได้ต่อสาย USB ตอนวัด — เป็น Wi-Fi)
+
+### สรุปทางเลือกสำหรับงาน IMU + CV
+
+| ทาง | fps | ต้องทำอะไร | sync |
+|---|---|---|---|
+| **A. อัดในเครื่อง iPhone** (Camera app ตั้ง 1080p60 / 4K60) | **60** | ไม่ต้องเขียนโค้ด | `record_session.py --sync-flash` (LED กระพริบ 3 ครั้ง) + `wall_clock_start` ใน meta.json |
+| **B. Continuity Camera เข้า Mac** | 30 | ต้องเขียนตัว capture (AVFoundation) | ดีที่สุด: กระบวนการเดียว ใช้ `t0` เดียวกัน ไม่ต้อง flash |
+| C. แอป iOS ของตัวเอง (AVCaptureSession) | 60 | เขียนแอป + Xcode | PTS ต่อเฟรมจากมือถือ |
+| D. iPhone ต่อสาย USB แล้วลอง Continuity ใหม่ | ? | เสียบสายแล้ววัดซ้ำ | ยังไม่ทดสอบ |
+
+**คำแนะนำ:** ถ้าต้อง 60 fps จริง → ทาง A (อัดที่มือถือ) แล้วใช้ LED flash เป็นจุด sync
+ถ้ายอม 30 fps → ทาง B ให้ความแม่นยำสุดเพราะ sensor กับวิดีโออยู่บนนาฬิกาเดียวกัน
+
+### สิทธิ์ที่ต้องอนุญาต (macOS TCC)
+
+กล้องถูกบล็อกตอนแรก: `OpenCV: not authorized to capture video (status 0)`
+แอปที่ต้องอนุญาตคือ **Ghostty** (ตัว terminal ที่รัน python)
+→ System Settings › Privacy & Security › Camera › เปิด Ghostty
+
+### dependency ที่เพิ่ม
+
+```
+pyobjc-framework-AVFoundation   # อ่าน/ตั้ง format กล้อง, ดึง PTS ต่อเฟรม
+```
+(ติดตั้งใน `.venv` แล้ว; `opencv-python` อย่างเดียวเลือก format ไม่ได้)
