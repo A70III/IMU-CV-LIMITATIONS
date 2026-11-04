@@ -140,3 +140,38 @@ orphe_core.SERVICE_OTHER_UUID            = db1b7aca-cda5-4453-a49b-33a53d3f0833
 - [ ] ตรวจว่า `set_led` กระพริบ**เห็นจริง**บนฮาร์ดแวร์ทั้งสองเครื่อง (ยังไม่ได้ยืนยันด้วยตา — ยืนยันแค่ว่า write สำเร็จและ อ่านค่ากลับได้)
 - [ ] ทดสอบพาธ Ctrl+C ของ `blink_led.py` ใน terminal จริง
 - [ ] ตรวจค่า `battery = 1` ว่าคือ 1% หรือเป็น raw ADC (ทั้งสองเครื่องรายงานค่าเดียวกัน)
+
+---
+
+## 7. Live dashboard (`active/live_dashboard.py`)
+
+เว็บแดชบอร์ด realtime ต่อ ORPHE 2 เครื่องพร้อมกัน ผ่าน SSE (stdlib ล้วน ไม่เพิ่ม dependency)
+
+```bash
+.venv/bin/python active/live_dashboard.py              # 2 เครื่อง + เปิด browser เอง
+.venv/bin/python active/live_dashboard.py -n 1         # เครื่องเดียว
+.venv/bin/python active/live_dashboard.py --led        # เปิด LED ค้างระหว่างสตรีม
+.venv/bin/python active/live_dashboard.py -p 9000 --no-browser
+```
+
+เปิด `http://127.0.0.1:8765/` — แต่ละเครื่องมี cards แยก แสดง acc (g) / |acc| / gyro (°/s) / quat (w x y z) / rate / samples / lost พร้อมกราฟ acc xyz ย้อนหลัง 150 จุด
+
+หน้าเว็บอ่านข้อมูลจาก `/events` (SSE) หรือ `/snapshot` (JSON ก้อนเดียว ใช้ debug ได้)
+
+### อัตราข้อมูลที่วัดจริง (raw GATT notify, 15 วิ ต่อเครื่อง)
+
+| เครื่อง | packets/s | bytes/packet | ตัวอย่าง/วิ | อาการ |
+|---|---|---|---|---|
+| `unit_b` (LR=3) | ~50 คงที่ | 92 | ~200 | นิ่ง ไม่หลุด 15 วิ |
+| `unit_a` (LR=2) | 10–20 และลดลง | 92 | 40–80 | หลุดเป็นระยะ (ครั้งหนึ่งหลุดที่ ~6 วิ) |
+
+- type `50` = v3 (200 Hz, 4 samples ต่อ packet) → rate ที่ dashboard แสดงจึงเป็น ~200 Hz
+- `unit_a` ยัง**สตรีมได้ไม่เต็มอัตรา** ต้องตรวจต่อ (แบต? เสาอากาศ? ของเสีย?) — ไม่ใช่บั๊กของโค้ด: ทดสอบด้วย `BleakClient.start_notify` เปล่าๆ ไม่ผ่าน `orphe_core` ก็ได้ผลเดียวกัน
+- ทั้งสองเครื่องรายงาน `battery = 1` เหมือนกัน (ยังไม่รู้ว่าคือ 1% หรือ raw ADC)
+
+### บทเรียนเรื่องเสถียรภาพการเชื่อมต่อ
+
+1. **connect ที่ timeout ต้องปิดทิ้ง** — ถ้าปล่อย `BleakClient` ที่ค้างไว้ ครั้งถัดไปจะพังต่อ (`connect timed out` ซ้ำๆ) จึงต้องเรียก `disconnect()` ในพาธที่ fail (ทำแล้วใน `connect_one` → `release()`)
+2. **สแกนระหว่างสตรีมอยู่จะแย่งอากาศ** — rssi ตกลงถึง -75..-93 dBm และ connect timeout ทั้งคู่ ควรกดปุ่มปลุกแล้วเว้นระยะก่อนลองใหม่
+3. **`BleakError: Service Discovery has not been performed yet`** = ลิงก์หลุดหลัง `connect()` (bleak เคลียร์ service cache ตอน disconnect) → ต้อง retry การอ่าน device information ไม่ใช่ตีความว่าโค้ดผิด
+4. dashboard ไม่ปิดตัวเองเมื่อเครื่องหลุด — มี manager task ต่อกลับทุก 4 วิ และหน้าเว็บโชว์สถานะ `link down` / `no data` ให้เห็น

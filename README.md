@@ -19,6 +19,7 @@ Live code. Everything here is expected to run.
 | file | what it does |
 |---|---|
 | `connect_two_devices.py` | discover both ORPHE units, connect them concurrently, identify each one |
+| `live_dashboard.py` | local web dashboard streaming both units' acc / gyro / quat in real time (SSE, stdlib only) |
 
 ### `legacy/`
 A copy of the upstream [ORPHE-CORE-visdata](https://github.com/Raririn01/ORPHE-CORE-visdata)
@@ -47,6 +48,7 @@ python3 -m venv .venv
 .venv/bin/pip install bleak numpy matplotlib opencv-python pymongo python-osc
 
 .venv/bin/python active/connect_two_devices.py --identify
+.venv/bin/python active/live_dashboard.py          # live web view on http://127.0.0.1:8765/
 ```
 
 Run from the repository root. Wake both units (press the button) before scanning —

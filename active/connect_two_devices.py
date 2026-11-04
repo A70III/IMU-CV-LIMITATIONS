@@ -194,17 +194,37 @@ def known_devices(use_cache):
 # --------------------------------------------------------------------------- #
 # connection
 # --------------------------------------------------------------------------- #
+async def release(orphe):
+    """Tear down a half-open client so it does not linger in CoreBluetooth.
+
+    A connect attempt that timed out keeps a pending request on the macOS side;
+    leaving it around makes the *next* attempt fail too, so failed connects have
+    to be closed explicitly instead of just dropped.
+    """
+    client = getattr(orphe, "client", None)
+    if client is None:
+        return
+    try:
+        if client.is_connected:
+            await client.disconnect()
+    except Exception:
+        pass
+
+
 async def connect_one(addr):
     """Connect one unit. Returns (Orphe|None, error-or-None)."""
     orphe = Orphe()
     try:
         ok = await asyncio.wait_for(orphe.connect(addr), timeout=CONNECT_TIMEOUT_SEC)
     except asyncio.TimeoutError:
+        await release(orphe)
         return None, f"connect timed out after {CONNECT_TIMEOUT_SEC}s"
     except Exception as exc:  # BleakError, CoreBluetooth errors, ...
+        await release(orphe)
         return None, f"{type(exc).__name__}: {exc}"
 
     if not ok or not orphe.is_connected():
+        await release(orphe)
         return None, "connect() reported failure"
     return orphe, None
 
