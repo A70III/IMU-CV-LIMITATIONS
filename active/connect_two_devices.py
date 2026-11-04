@@ -64,7 +64,14 @@ NAME_KEYWORD = "CR-"
 
 CACHE_PATH = Path(__file__).with_name("orphe_devices.json")  # local, gitignored
 
+# bleak's own connect timeout (10 s on CoreBluetooth). It must be allowed to
+# expire on its own: on timeout the backend cancels the pending
+# cancelPeripheralConnection_ properly. Wrapping the call in asyncio.wait_for
+# instead aborts it before that cleanup runs and leaves a half-open link that
+# makes every subsequent connect attempt time out too.
 CONNECT_TIMEOUT_SEC = 10
+# Last-resort guard, only for a backend that hangs without ever timing out.
+CONNECT_HARD_LIMIT_SEC = 30
 
 SETTLE_SEC = 2.0
 
@@ -161,7 +168,10 @@ async def scan_for_devices(expected, timeout):
         if not device.name or NAME_KEYWORD not in device.name:
             return
         is_new = device.address not in found
-        found[device.address] = {"name": device.name, "rssi": adv.rssi}
+        # keep the BLEDevice: handing it to BleakClient skips bleak's internal
+        # "find_device_by_address" scan, which has no timeout (see connect_one)
+        found[device.address] = {"name": device.name, "rssi": adv.rssi,
+                                 "device": device}
         if is_new:
             print(f"  + {unit_label(device.address):18} {device.address}  rssi={adv.rssi}")
 
@@ -211,15 +221,37 @@ async def release(orphe):
         pass
 
 
-async def connect_one(addr):
+async def find_device(addr, timeout=None):
+    """Resolve an address to a BLEDevice with a bounded scan.
+
+    BleakClient(address) resolves the address with its own internal scan whose
+    timeout is `None` (BleakClient's default), so connecting to a unit that is
+    not advertising right now hangs forever instead of failing. Scanning here
+    first turns that into a fast, explicit "not advertising".
+    """
+    return await BleakScanner.find_device_by_filter(
+        lambda d, ad: d.address.lower() == addr.lower(),
+        timeout=CONNECT_TIMEOUT_SEC if timeout is None else timeout,
+    )
+
+
+async def connect_one(addr, device=None):
     """Connect one unit. Returns (Orphe|None, error-or-None)."""
+    if device is None:
+        try:
+            device = await find_device(addr)
+        except Exception as exc:
+            return None, f"scan failed: {type(exc).__name__}: {exc}"
+        if device is None:
+            return None, "not advertising (asleep, or still linked to the OS)"
+
     orphe = Orphe()
     try:
-        ok = await asyncio.wait_for(orphe.connect(addr), timeout=CONNECT_TIMEOUT_SEC)
+        ok = await asyncio.wait_for(orphe.connect(device), timeout=CONNECT_HARD_LIMIT_SEC)
     except asyncio.TimeoutError:
         await release(orphe)
-        return None, f"connect timed out after {CONNECT_TIMEOUT_SEC}s"
-    except Exception as exc:  # BleakError, CoreBluetooth errors, ...
+        return None, f"connect hung for more than {CONNECT_HARD_LIMIT_SEC}s"
+    except Exception as exc:  # bleak timeouts, BleakError, CoreBluetooth errors
         await release(orphe)
         return None, f"{type(exc).__name__}: {exc}"
 

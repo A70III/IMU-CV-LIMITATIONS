@@ -133,17 +133,71 @@ orphe_core.SERVICE_OTHER_UUID            = db1b7aca-cda5-4453-a49b-33a53d3f0833
 
 ---
 
-## 6. ยังค้างอยู่ / TODO
+## 6. ทำไมมันหลุดบ่อย — สาเหตุที่ยืนยันแล้ว
 
-- [ ] ตัดสินความหมายของ `LR` แล้วเติม `role` ใน `DEVICE_REGISTRY`
-- [ ] ตัดสินใจว่าจะแก้ `legacy/orphe_core.py` ไหม: เพิ่ม retry ใน `connect()`, แก้ docstring, แก้ค่า service UUID ให้ตรง
-- [ ] ตรวจว่า `set_led` กระพริบ**เห็นจริง**บนฮาร์ดแวร์ทั้งสองเครื่อง (ยังไม่ได้ยืนยันด้วยตา — ยืนยันแค่ว่า write สำเร็จและ อ่านค่ากลับได้)
-- [ ] ทดสอบพาธ Ctrl+C ของ `blink_led.py` ใน terminal จริง
-- [ ] ตรวจค่า `battery = 1` ว่าคือ 1% หรือเป็น raw ADC (ทั้งสองเครื่องรายงานค่าเดียวกัน)
+เรียงตามความสำคัญ — สองข้อแรกคือบั๊กในโค้ดของเราที่แก้ไปแล้ว
+
+### 6.1 `BleakClient(address)` สแกนหา device แบบไม่มี timeout → ค้าง
+
+bleak 3.0.2: `BleakClient.__init__` มี `timeout=None` แล้วส่งต่อไปเป็น
+`self._timeout = kwargs["timeout"]` ของ backend → `CoreBluetoothClient.connect()` เรียก
+`BleakScanner.find_device_by_address(self.address, timeout=None)` = **สแกนจนเจอ ไม่มีกำหนดเวลา**
+
+ผลคือ "ต่อไม่ติดแล้วค้าง" ไม่ใช่ "ต่อไม่ติดแล้ว error" — และถ้าผู้ใช้ไปตัดด้วย `asyncio.wait_for`
+จะตัดกลางการสแกน/กลางคำขอ connect ของ CoreBluetooth
+
+### 6.2 `asyncio.wait_for` ตัดกลาง connect → เกิด zombie link
+
+`CentralManagerDelegate.connect()` จัดการ timeout ของตัวเองอย่างถูกต้อง (สั่ง
+`cancelPeripheralConnection_` ให้) แต่ `wait_for` จากข้างนอกตัดก่อนถึงบรรทัดนั้น
+→ CoreBluetooth ยังถือ link ครึ่งๆ อยู่ → **อุปกรณ์ไม่ยอมรับ connection ใหม่** จนกว่าจะหลุดเอง
+
+หลักฐาน: `system_profiler SPBluetoothDataType` ขณะที่แอปต่ออยู่แค่เครื่องเดียว รายงาน `CR-3`
+**สองตัว** ในสถานะ `Connected` (MAC `F4:1B:9B:AF:20:5D` และ `D0:A3:43:7D:01:BD`)
+พอปิดแดชบอร์ดแบบสะอาด ทั้งสองรายการหายไป → ตัวที่เกินมาคือ link ค้างจากโปรเซสที่ถูก kill
+
+**แก้แล้ว:** `connect_one()` ไม่ใช้ `wait_for` ตัดสิน timeout อีก แต่
+1) หา `BLEDevice` ด้วยสแกนที่มีขอบเขตก่อน (`find_device`) ถ้าไม่เจอ → fail เร็วด้วยข้อความ
+   `not advertising (asleep, or still linked to the OS)`
+2) ส่ง `BLEDevice` ให้ `BleakClient` → ไม่มีการสแกนภายในของ bleak อีก
+3) เหลือ `wait_for` แค่เป็น hard limit 30 วิ (กรณี backend ค้างจริงๆ เท่านั้น)
+
+### 6.3 ตัวเครื่องเอง: unit_a สตรีมได้ต่ำกว่า unit_b มาก
+
+วัดด้วย raw GATT notify (ไม่ผ่าน `orphe_core` เลย):
+
+```
+unit_b: 49,50,46,52,50,36,36,30,42,48,50,48,51,51,50  pkts/s  -> นิ่ง
+unit_a: 11,8,5,6,1 ... แล้วหลุด                                -> ทรุดแล้วขาด
+```
+
+บางรอบ unit_a ก็ทำได้ ~192 Hz เท่ากับ unit_b → เป็นปัญหาที่ลิงก์/ตัวเครื่อง ไม่ใช่โค้ด
+ถ้าต้องการความน่าเชื่อถือ ให้ตรวจ: ชาร์จให้เต็ม, Power cycle, วางใกล้ Mac, และเลี่ยงการสแกน
+ระหว่างสตรีมอยู่ (การสแกนแย่ง airtime)
+
+### 6.4 การอ่าน RSSI
+
+`BleakClient` ไม่มีเมธอด `get_rssi()` สาธารณะใน bleak 3.x — อยู่ที่ backend:
+```python
+orphe.client._backend.get_rssi()   # CoreBluetooth ทำได้, BlueZ ไม่มี
+```
+ถ้าเรียก `client.get_rssi()` จะได้ `AttributeError` (แล้วโค้ดที่กลืน exception จะโชว์ RSSI ว่าง)
 
 ---
 
-## 7. Live dashboard (`active/live_dashboard.py`)
+## 7. ยังค้างอยู่ / TODO
+
+- [ ] ตัดสินความหมายของ `LR` แล้วเติม `role` ใน `DEVICE_REGISTRY`
+- [ ] ตรวจ `unit_a` ว่าเป็นที่แบต/เสา/ตัวเครื่อง (สตรีมได้ 191 Hz บางรอบ, 20 Hz บางรอบ, หลุดบ่อย)
+- [ ] พิจารณาเลี่ยงการสแกนระหว่างสตรีม (แย่ง airtime)
+- [ ] ตัดสินใจว่าจะแก้ `legacy/orphe_core.py` ไหม: เพิ่ม retry ใน `connect()`, แก้ docstring, แก้ค่า service UUID ให้ตรง
+- [ ] ตรวจว่า `set_led` กระพริบ**เห็นจริง**บนฮาร์ดแวร์ทั้งสองเครื่อง (ยังไม่ได้ยืนยันด้วยตา — ยืนยันแค่ว่า write สำเร็จและ อ่านค่ากลับได้)
+- [ ] ทดสอบพาธ Ctrl+C ของ `blink_led.py` ใน terminal จริง
+- [x] ~~ตรวจค่า `battery = 1`~~ → เป็น ordinal: 0=LOW, 1=MID, 2=HIGH; ทั้งคู่ = MID
+
+---
+
+## 8. Live dashboard (`active/live_dashboard.py`)
 
 เว็บแดชบอร์ด realtime ต่อ ORPHE 2 เครื่องพร้อมกัน ผ่าน SSE (stdlib ล้วน ไม่เพิ่ม dependency)
 
@@ -167,7 +221,10 @@ orphe_core.SERVICE_OTHER_UUID            = db1b7aca-cda5-4453-a49b-33a53d3f0833
 
 - type `50` = v3 (200 Hz, 4 samples ต่อ packet) → rate ที่ dashboard แสดงจึงเป็น ~200 Hz
 - `unit_a` ยัง**สตรีมได้ไม่เต็มอัตรา** ต้องตรวจต่อ (แบต? เสาอากาศ? ของเสีย?) — ไม่ใช่บั๊กของโค้ด: ทดสอบด้วย `BleakClient.start_notify` เปล่าๆ ไม่ผ่าน `orphe_core` ก็ได้ผลเดียวกัน
-- ทั้งสองเครื่องรายงาน `battery = 1` เหมือนกัน (ยังไม่รู้ว่าคือ 1% หรือ raw ADC)
+- `battery` เป็น **ระดับ ordinal ไม่ใช่เปอร์เซ็นต์**: `0=LOW`, `1=MID`, `2=HIGH` (ยืนยันจาก `legacy/gui.py`)
+  ทั้งสองเครื่องรายงาน `1` = **MID** → แบตไม่ได้ใกล้หมด อย่าตีความว่า 1%
+- หน้าจอโชว์ RSSI สด (อ่านทุก 2 วิ), จำนวน link drops, และ device information ทั้งบล็อก
+  (`LR · REC · auto-run`, `LED`, `log H/L`, ช่วง acc/gyro, MTU) — รีเฟรชทุก 20 วิ
 
 ### บทเรียนเรื่องเสถียรภาพการเชื่อมต่อ
 
