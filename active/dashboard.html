@@ -66,6 +66,24 @@
   .legend i { font-style: normal; }
   .wait { color: #6e7781; padding: 34px 0; }
   .drop-hot { color: #cf222e; font-weight: 600; }
+  .cam { grid-column: 1 / -1; }
+  .cam .frame { position: relative; background: #000; border-radius: 8px;
+                overflow: hidden; line-height: 0; }
+  .cam img { width: 100%; max-height: 62vh; object-fit: contain; display: block; }
+  .cam .overlay { position: absolute; left: 10px; top: 10px; display: flex;
+                  gap: 8px; font-size: 11px; }
+  .cam .overlay span { background: rgba(255,255,255,.88); color: #1f2328;
+                       padding: 2px 8px; border-radius: 999px;
+                       border: 1px solid #d0d7de; }
+  .cam .rowline { display: flex; flex-wrap: wrap; gap: 18px; font-size: 12px;
+                  color: #57606a; margin-top: 8px; align-items: center; }
+  .cam .rowline b { color: #1f2328; font-weight: 600;
+                    font-variant-numeric: tabular-nums; }
+  .cam button { font: inherit; font-size: 12px; padding: 3px 10px; cursor: pointer;
+                background: #f6f8fa; color: #1f2328;
+                border: 1px solid #d0d7de; border-radius: 6px; }
+  .cam button:hover { background: #eaeef2; }
+  .cam .err { color: #cf222e; font-size: 12px; padding: 24px 0; }
 </style>
 </head>
 <body>
@@ -79,7 +97,26 @@
   <span>Hz — display only: scales the chart time axis and the "% of nominal"
         column. The units stream at their own fixed rate.</span>
 </div>
-<div id="grid" class="grid"></div>
+<div id="grid" class="grid">
+  <div class="card cam">
+    <h2>CAMERA<small id="cam-title">starting…</small></h2>
+    <div class="frame">
+      <img id="cam" alt="camera preview">
+      <div class="overlay">
+        <span id="cam-fps">— fps</span>
+        <span id="cam-res">—</span>
+      </div>
+    </div>
+    <div class="rowline">
+      <span>camera <b id="cam-measured">—</b> fps</span>
+      <span>frames <b id="cam-count">0</b></span>
+      <span>sensor nominal <b id="cam-nominal">—</b> Hz</span>
+      <span id="cam-match">—</span>
+      <button id="cam-usefps" type="button">match sensor rate to camera</button>
+    </div>
+    <div class="err" id="cam-err" style="display:none"></div>
+  </div>
+</div>
 <div id="wait" class="wait">Waiting for a unit — press its button to wake it.</div>
 <script>
 const HISTORY = 150;          // points kept per trace
@@ -287,6 +324,62 @@ function render(snap) {
       + `${drops} link drop(s) · up ${snap.uptime_s}s`
     : `no live data · ${drops} link drop(s) — press a unit's button`;
 }
+
+// ---- camera --------------------------------------------------------------
+const camImg = document.getElementById('cam');
+const camErr = document.getElementById('cam-err');
+let camFps = 0;
+
+camImg.src = '/stream.mjpg';
+camImg.onerror = () => {
+  camImg.style.display = 'none';
+  camErr.style.display = 'block';
+  camErr.textContent = 'camera preview unavailable — see /camera';
+};
+
+function pollCamera() {
+  fetch('/camera')
+    .then((r) => r.json())
+    .then((c) => {
+      if (!c.ok) {
+        camImg.style.display = 'none';
+        camErr.style.display = 'block';
+        camErr.textContent = c.error || 'camera not available';
+        document.getElementById('cam-title').textContent = 'not available';
+        return;
+      }
+      camImg.style.display = '';
+      camErr.style.display = 'none';
+      camFps = c.fps;
+      document.getElementById('cam-title').textContent =
+        `index ${c.index} · ${c.width}x${c.height} native · ${c.out_width}px preview`;
+      document.getElementById('cam-fps').textContent = `${c.fps.toFixed(1)} fps`;
+      document.getElementById('cam-res').textContent = `${c.width}x${c.height}`;
+      document.getElementById('cam-measured').textContent = c.fps.toFixed(1);
+      document.getElementById('cam-count').textContent = c.frames;
+      const hz = nominalHz();
+      document.getElementById('cam-nominal').textContent = hz;
+      const match = document.getElementById('cam-match');
+      const diff = Math.abs(hz - c.fps);
+      const okMatch = c.fps > 0 && diff < 1.0;
+      match.textContent = c.fps > 0
+        ? (okMatch ? 'matched to the camera' : `sensor grid is ${diff.toFixed(1)} Hz off the camera`)
+        : 'camera not streaming';
+      match.style.color = okMatch ? '#1a7f37' : '#9a6700';
+    })
+    .catch(() => {});
+}
+
+document.getElementById('cam-usefps').addEventListener('click', () => {
+  if (camFps > 0) {
+    hzInput.value = Math.round(camFps);
+    applyHz();
+    pollCamera();
+  }
+});
+
+pollCamera();
+setInterval(pollCamera, 1000);
 
 // ---- stream --------------------------------------------------------------
 const es = new EventSource('/events');

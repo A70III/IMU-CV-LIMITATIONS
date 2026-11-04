@@ -419,3 +419,27 @@ $ AVFoundation เผย format ของ iPhone
 pyobjc-framework-AVFoundation   # อ่าน/ตั้ง format กล้อง, ดึง PTS ต่อเฟรม
 ```
 (ติดตั้งใน `.venv` แล้ว; `opencv-python` อย่างเดียวเลือก format ไม่ได้)
+
+
+### 10.1 แสดงกล้องสดในเว็บ (ทำแล้ว)
+
+`active/live_dashboard.py` เปิดกล้องเป็น preview ในหน้าเดียวกันกับค่าเซนเซอร์
+
+| endpoint | ใช้ทำอะไร |
+|---|---|
+| `/stream.mjpg` | MJPEG (`multipart/x-mixed-replace`) — `<img src="/stream.mjpg">` แสดงได้เลย |
+| `/frame.jpg` | snapshot เดี่ยว (ไว้ debug) |
+| `/camera` | JSON: index, ok, error, native width/height, preview width, fps ที่วัดได้, frames |
+
+```bash
+.venv/bin/python active/live_dashboard.py                  # กล้อง index 0 + เซนเซอร์ 2 เครื่อง
+.venv/bin/python active/live_dashboard.py --camera 1        # เปลี่ยนกล้อง
+.venv/bin/python active/live_dashboard.py --camera-width 640 --camera-quality 60   # ลด CPU
+.venv/bin/python active/live_dashboard.py --no-camera
+```
+
+- encode JPEG ครั้งเดียวในเธรดกล้อง → หลาย browser ดูพร้อมกันต้นทุนเท่าเดิม
+- วัดจริง: native 1920x1080, preview 960 px, **30.1–30.2 fps**, ~1.15 MB/s, CPU ~48% ของ 1 core
+- หน้าเว็บมีปุ่ม **"match sensor rate to camera"** → ตั้ง nominal Hz ตาม fps กล้องที่วัดได้
+  (ตอบโจทย์ "เก็บ Hz ให้เท่า fps กล้อง" ที่ระดับ UI; ตัว resample จริงอยู่ที่ `record_session.py`)
+- ถ้ายังไม่เปิดสิทธิ์กล้อง จะขึ้น 503 + ข้อความบอกสาเหตุบนการ์ด

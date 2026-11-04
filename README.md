@@ -19,7 +19,7 @@ Live code. Everything here is expected to run.
 | file | what it does |
 |---|---|
 | `connect_two_devices.py` | discover both ORPHE units, connect them concurrently, identify each one |
-| `live_dashboard.py` | local web dashboard server — streams both units' acc / gyro / quat plus device info (SSE, stdlib only) |
+| `live_dashboard.py` | local web dashboard server — streams both units' acc / gyro / quat plus device info (SSE, stdlib only) and an MJPEG camera preview |
 | `dashboard.html` | the dashboard page itself; edit and reload, no restart |
 | `record_session.py` | record both units and resample them onto a camera-fps grid (for IMU+video work) |
 
