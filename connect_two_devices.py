@@ -16,6 +16,8 @@ that is both unreliable (a single 5 s scan misses them often) and arbitrary
 
 Hardware notes (measured on macOS, 2026-11)
 -------------------------------------------
+Full write-up incl. the two-unit mapping: ORPHE_TWO_UNITS.md
+
 * The advertised name is "CR-3", the address is a macOS per-host UUID.
 * The units advertise service `a54faa30-fff1-4d5c-9ff0-6ae76c13d966`.
   That is NOT `SERVICE_ORPHE_INFORMATION_UUID` (01a9d6b5-...) or
@@ -48,6 +50,53 @@ from orphe_core import CHARACTERISTIC_DEVICE_INFORMATION_UUID, Orphe
 # The units advertise themselves as "CR-3"; matching on "CR-" keeps us
 # tolerant of other CR-series firmware revisions.
 NAME_KEYWORD = "CR-"
+
+# --------------------------------------------------------------------------- #
+# unit registry
+# --------------------------------------------------------------------------- #
+# Physical mapping confirmed on the bench: blinking one unit at a time with
+# --identify matched the address order above, twice, with no swap.
+#
+# Addresses are macOS per-host UUIDs, not hardware MACs - they stay stable on
+# this machine but will differ on another one. Re-run --identify there and edit
+# this table. `orphe_devices.json` (the scan cache) is local and gitignored;
+# this table is the committed source of truth.
+#
+# `lr` is the value the unit reports in its device-information block. The two
+# units differ (2 vs 3), which makes it the cheapest way to tell them apart
+# without blinking. What LR *means* - left/right, mounting side, something
+# else - is deliberately NOT decided yet, so `role` stays None. Set it when the
+# experiment settles on a definition; nothing else in this file depends on it.
+DEVICE_REGISTRY = {
+    "4DCB8401-F9C9-FF00-4D8A-898312679635": {
+        "label": "unit_a",
+        "lr": 2,
+        "role": None,  # TODO: assign once the role vocabulary is defined
+    },
+    "ED7B693F-B015-CDF7-E6A7-6905EF68002A": {
+        "label": "unit_b",
+        "lr": 3,
+        "role": None,  # TODO: assign once the role vocabulary is defined
+    },
+}
+
+# Placeholder for the flag LR is expected to carry. Keep as raw numbers until
+# the vocabulary exists, so the scripts do not bake in a guess.
+LR_UNIT_A = DEVICE_REGISTRY["4DCB8401-F9C9-FF00-4D8A-898312679635"]["lr"]
+LR_UNIT_B = DEVICE_REGISTRY["ED7B693F-B015-CDF7-E6A7-6905EF68002A"]["lr"]
+
+
+def unit_label(address):
+    """Human label for an address: registry label, else a short fallback."""
+    entry = DEVICE_REGISTRY.get(address)
+    if entry:
+        return entry["label"]
+    return f"unit_{address[:8]}"
+
+
+def registry_entry(address):
+    """Registry entry for an address, or None for an unregistered unit."""
+    return DEVICE_REGISTRY.get(address)
 
 CACHE_PATH = Path(__file__).with_name("orphe_devices.json")
 
@@ -137,7 +186,7 @@ async def resolve_devices(expected, timeout, use_cache):
 # --------------------------------------------------------------------------- #
 # connection
 # --------------------------------------------------------------------------- #
-async def connect_one(addr, name):
+async def connect_one(addr):
     """Connect one unit. Returns (Orphe|None, error-or-None)."""
     orphe = Orphe()
     try:
@@ -154,14 +203,12 @@ async def connect_one(addr, name):
 
 async def connect_all(devices):
     """Connect every device concurrently. Returns [(addr, Orphe)] for the winners."""
-    names = [f"{meta.get('name', '?')} {addr}" for addr, meta in devices.items()]
+    labels = [f"{unit_label(addr)} ({addr})" for addr in devices]
     print(f"\nConnecting to {len(devices)} device(s) concurrently ...")
-    results = await asyncio.gather(
-        *(connect_one(addr, devices[addr].get("name")) for addr in devices)
-    )
+    results = await asyncio.gather(*(connect_one(addr) for addr in devices))
 
     connected, dead = [], []
-    for (addr, label), (orphe, err) in zip(zip(devices, names), results):
+    for (addr, label), (orphe, err) in zip(zip(devices, labels), results):
         if orphe is None:
             print(f"  x {label}: {err}")
             dead.append(addr)
@@ -174,11 +221,18 @@ async def connect_all(devices):
 async def describe(addr, orphe):
     """Read and print the device information block for one unit."""
     info = await orphe.read_device_information()
-    print(f"\n[{addr}]")
+    print(f"\n[{unit_label(addr)}] {addr}")
     print(f"  battery={info.battery}  LED={info.led}  LR={info.lr}  REC={info.rec}")
     print(f"  auto_run={info.auto_run}  log={info.log_high}/{info.log_low}")
     print(f"  acc_range={info.range.acc}  gyro_range={info.range.gyro}")
     print(f"  mtu={orphe.client.mtu_size}")
+
+    entry = registry_entry(addr)
+    if entry is None:
+        print("  ! not in DEVICE_REGISTRY - run --identify, then add it there")
+    elif entry["lr"] != info.lr:
+        print(f"  ! LR mismatch: registry says {entry['lr']}, unit says {info.lr} "
+              f"- addresses may have shifted, re-run --identify")
     return info
 
 
@@ -186,7 +240,8 @@ async def identify(connected, cycles=4, period=0.4):
     """Blink one unit at a time so you can tell the physical units apart."""
     print("\nIdentifying units one at a time - watch which unit blinks:")
     for addr, orphe in connected:
-        print(f"  >>> BLINKING NOW: {addr}")
+        entry = registry_entry(addr) or {}
+        print(f"  >>> BLINKING NOW: {unit_label(addr)}  (LR registry={entry.get('lr')})  {addr}")
         try:
             await orphe.set_led_brightness(255)
             for _ in range(cycles):
@@ -205,7 +260,7 @@ async def disconnect_all(connected):
     for addr, orphe in connected:
         try:
             await orphe.disconnect()
-            print(f"  - {addr}")
+            print(f"  - {unit_label(addr)} ({addr})")
         except Exception as exc:
             print(f"  ! {addr}: {type(exc).__name__}: {exc}")
 
