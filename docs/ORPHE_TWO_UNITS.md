@@ -1,7 +1,7 @@
 # ORPHE CORE — สองเครื่องบนโต๊ะทดลอง
 
 บันทึกผลจากการต่อ ORPHE CORE 2 เครื่องพร้อมกัน (MacBook, macOS, 2026-11-04)
-ใช้คู่กับ `connect_two_devices.py`
+ใช้คู่กับ `active/connect_two_devices.py`
 
 ---
 
@@ -13,14 +13,14 @@
 | ชื่อที่ advertise | `CR-3` (ทั้งสองเครื่องชื่อเหมือนกัน) |
 | ตัวระบุเครื่อง | address ของ macOS (UUID) + ค่า `LR` ใน device information |
 | MTU | 127 ทั้งคู่ |
-| Service UUID ที่ advertise | `a54faa30-fff1-4d5c-9ff0-6ae76c13d966` (**ไม่ตรงกับค่าคงที่ใน `orphe_core.py`**) |
+| Service UUID ที่ advertise | `a54faa30-fff1-4d5c-9ff0-6ae76c13d966` (**ไม่ตรงกับค่าคงที่ใน `legacy/orphe_core.py`**) |
 | Characteristic UUID | ใช้ได้ปกติ (อ่าน device information ผ่าน `24354f22-…` สำเร็จ) |
 
 ---
 
 ## 2. Registry ของสองเครื่อง (stand-in)
 
-ค่าจริงอยู่ที่ตัวแปร `DEVICE_REGISTRY` ใน `connect_two_devices.py`
+ค่าจริงอยู่ที่ตัวแปร `DEVICE_REGISTRY` ใน `active/connect_two_devices.py`
 
 | label | address (macOS UUID) | LR | role |
 |---|---|---|---|
@@ -44,7 +44,7 @@
 `4DCB8401-…` / `ED7B693F-…` เป็น **UUID ที่ macOS สร้างให้เองต่อเครื่อง** ไม่ใช่ MAC address ของฮาร์ดแวร์
 
 - ค่าจะคงที่บนเครื่องนี้ แต่**เปลี่ยนเมื่อไปรันบนเครื่องอื่น**
-- ย้ายเครื่อง → รัน `connect_two_devices.py --identify` ใหม่ แล้วแก้ `DEVICE_REGISTRY`
+- ย้ายเครื่อง → รัน `active/connect_two_devices.py --identify` ใหม่ แล้วแก้ `DEVICE_REGISTRY`
 - `orphe_devices.json` เป็นแค่ cache ที่สแกนเจอ (gitignore ไว้) — `DEVICE_REGISTRY` ในโค้ดคือ source of truth
 - สคริปต์จะเตือน `LR mismatch` ถ้า address ที่เชื่อมต่อได้ให้ค่า LR ไม่ตรงกับ registry (สัญญาณว่า address เพี้ยน)
 
@@ -111,30 +111,32 @@ orphe_core.SERVICE_OTHER_UUID            = db1b7aca-cda5-4453-a49b-33a53d3f0833
 
 ---
 
-## 5. วิธีใช้ `connect_two_devices.py`
+## 5. วิธีใช้ `active/connect_two_devices.py`
 
 ```bash
-.venv/bin/python connect_two_devices.py                 # หา 2 เครื่อง + ต่อ + identify
-.venv/bin/python connect_two_devices.py --identify      # กระพริบทีละเครื่องเพื่อ map
-.venv/bin/python connect_two_devices.py -n 1            # มีเครื่องเดียว
-.venv/bin/python connect_two_devices.py -t 60           # สแกนนานขึ้น (default 30 วิ)
-.venv/bin/python connect_two_devices.py --rescan        # ลืม cache สแกนใหม่
+.venv/bin/python active/connect_two_devices.py                 # หา 2 เครื่อง + ต่อ + identify
+.venv/bin/python active/connect_two_devices.py --identify      # กระพริบทีละเครื่องเพื่อ map
+.venv/bin/python active/connect_two_devices.py -n 1            # มีเครื่องเดียว
+.venv/bin/python active/connect_two_devices.py -t 60           # สแกนนานขึ้น (default 30 วิ)
+.venv/bin/python active/connect_two_devices.py --rescan        # ข้าม cache (ยังใช้ registry)
 ```
 
 ต่างจาก `orphe_core.connect()` ตรงที่:
 
 1. สะสม advertisement แทน single-pass scan
 2. ต่อด้วย address ชัดเจน → รู้แน่ว่าคุยกับ `unit_a` หรือ `unit_b`
-3. cache address ไว้ → รอบหลังต่อตรงไม่ต้องสแกน
+3. ใช้ `DEVICE_REGISTRY` เป็น source of truth → ปกติต่อตรงได้เลยไม่ต้องสแกน
 4. ต่อขนานด้วย `asyncio.gather`
-5. เตือนเมื่อ LR ที่อ่านได้ไม่ตรงกับ registry
+5. ถ้าเครื่องใดไม่ติด → สแกนอีกรอบหาตัวที่ยังขาด (ไม่รอ timeout เปล่าๆ เหมือนเดิม)
+6. เตือนเมื่อ LR ที่อ่านได้ไม่ตรงกับ registry (สัญญาณว่า address เพี้ยน)
+7. cache ใน `orphe_devices.json` (gitignored) เป็นแค่ตัวช่วย ไม่ใช่ข้อมูลหลัก
 
 ---
 
 ## 6. ยังค้างอยู่ / TODO
 
 - [ ] ตัดสินความหมายของ `LR` แล้วเติม `role` ใน `DEVICE_REGISTRY`
-- [ ] ตัดสินใจว่าจะแก้ `orphe_core.py` ไหม: เพิ่ม retry ใน `connect()`, แก้ docstring, แก้ค่า service UUID ให้ตรง
+- [ ] ตัดสินใจว่าจะแก้ `legacy/orphe_core.py` ไหม: เพิ่ม retry ใน `connect()`, แก้ docstring, แก้ค่า service UUID ให้ตรง
 - [ ] ตรวจว่า `set_led` กระพริบ**เห็นจริง**บนฮาร์ดแวร์ทั้งสองเครื่อง (ยังไม่ได้ยืนยันด้วยตา — ยืนยันแค่ว่า write สำเร็จและ อ่านค่ากลับได้)
 - [ ] ทดสอบพาธ Ctrl+C ของ `blink_led.py` ใน terminal จริง
 - [ ] ตรวจค่า `battery = 1` ว่าคือ 1% หรือเป็น raw ADC (ทั้งสองเครื่องรายงานค่าเดียวกัน)

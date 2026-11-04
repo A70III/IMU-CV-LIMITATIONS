@@ -8,15 +8,17 @@ and takes the first device whose name contains "CR-". With two units nearby
 that is both unreliable (a single 5 s scan misses them often) and arbitrary
 (it has no idea which unit it grabbed). This module fixes both problems:
 
-* scanning accumulates advertisements over a window and retries until the
-  requested number of units shows up (visibility of these units is bursty),
+* scanning accumulates advertisements over a window instead of trusting one
+  pass (visibility of these units is bursty),
 * every unit is connected by explicit address, so you always know which one
   you are talking to,
-* the addresses are cached, so later runs skip the flaky scan entirely.
+* the addresses are kept in a registry (and cached), so the common case does
+  not even need a scan, and a unit that is asleep gets one rescan instead of
+  twenty seconds of dead waiting.
 
 Hardware notes (measured on macOS, 2026-11)
 -------------------------------------------
-Full write-up incl. the two-unit mapping: ORPHE_TWO_UNITS.md
+Full write-up incl. the two-unit mapping: docs/ORPHE_TWO_UNITS.md
 
 * The advertised name is "CR-3", the address is a macOS per-host UUID.
 * The units advertise service `a54faa30-fff1-4d5c-9ff0-6ae76c13d966`.
@@ -28,11 +30,13 @@ Full write-up incl. the two-unit mapping: ORPHE_TWO_UNITS.md
 
 Usage
 -----
-    python connect_two_devices.py                    # find 2, connect, identify
-    python connect_two_devices.py --expected 1       # only one unit around
-    python connect_two_devices.py --timeout 60       # scan longer
-    python connect_two_devices.py --rescan           # ignore the cache
-    python connect_two_devices.py --identify         # blink units one by one
+    .venv/bin/python active/connect_two_devices.py            # find 2, connect, identify
+    .venv/bin/python active/connect_two_devices.py -n 1       # only one unit around
+    .venv/bin/python active/connect_two_devices.py -t 60      # scan longer
+    .venv/bin/python active/connect_two_devices.py --rescan   # ignore the cache
+    .venv/bin/python active/connect_two_devices.py --identify # blink units one by one
+
+Run from the repository root; the shared virtualenv lives there too.
 """
 
 import argparse
@@ -42,14 +46,27 @@ import sys
 import time
 from pathlib import Path
 
-from bleak import BleakClient, BleakScanner
-from bleak.exc import BleakBluetoothNotAvailableError
+# orphe_core.py is the driver from the original ORPHE-CORE-visdata project; it
+# lives under legacy/ so the old scripts stay runnable in place. Reuse it rather
+# than forking a copy.
+LEGACY_DIR = Path(__file__).resolve().parent.parent / "legacy"
+if str(LEGACY_DIR) not in sys.path:
+    sys.path.insert(0, str(LEGACY_DIR))
 
-from orphe_core import CHARACTERISTIC_DEVICE_INFORMATION_UUID, Orphe
+from bleak import BleakClient, BleakScanner  # noqa: E402
+from bleak.exc import BleakBluetoothNotAvailableError  # noqa: E402
+
+from orphe_core import CHARACTERISTIC_DEVICE_INFORMATION_UUID, Orphe  # noqa: E402
 
 # The units advertise themselves as "CR-3"; matching on "CR-" keeps us
 # tolerant of other CR-series firmware revisions.
 NAME_KEYWORD = "CR-"
+
+CACHE_PATH = Path(__file__).with_name("orphe_devices.json")  # local, gitignored
+
+CONNECT_TIMEOUT_SEC = 10
+
+SETTLE_SEC = 2.0
 
 # --------------------------------------------------------------------------- #
 # unit registry
@@ -98,10 +115,6 @@ def registry_entry(address):
     """Registry entry for an address, or None for an unregistered unit."""
     return DEVICE_REGISTRY.get(address)
 
-CACHE_PATH = Path(__file__).with_name("orphe_devices.json")
-
-CONNECT_TIMEOUT_SEC = 20
-
 
 # --------------------------------------------------------------------------- #
 # device cache
@@ -120,7 +133,7 @@ def load_cache():
 def save_cache(devices):
     payload = {
         addr: {
-            "name": meta.get("name", "?"),
+            "name": meta.get("name", "CR-3"),
             "last_seen": time.strftime("%Y-%m-%dT%H:%M:%S"),
         }
         for addr, meta in devices.items()
@@ -150,7 +163,7 @@ async def scan_for_devices(expected, timeout):
         is_new = device.address not in found
         found[device.address] = {"name": device.name, "rssi": adv.rssi}
         if is_new:
-            print(f"  + {device.name:10} {device.address}  rssi={adv.rssi}")
+            print(f"  + {unit_label(device.address):18} {device.address}  rssi={adv.rssi}")
 
     print(f"Scanning for {expected} device(s) named '*{NAME_KEYWORD}*' "
           f"(up to {timeout:.0f}s) ...")
@@ -159,27 +172,22 @@ async def scan_for_devices(expected, timeout):
         while loop.time() < deadline and len(found) < expected:
             await asyncio.sleep(0.25)
         if len(found) >= expected:
-            # keep listening briefly so all units get a fair RSSI reading
-            await asyncio.sleep(2)
+            # keep listening briefly so every unit gets a fair RSSI reading
+            await asyncio.sleep(SETTLE_SEC)
 
     return found
 
 
-async def resolve_devices(expected, timeout, use_cache):
-    """Pick the addresses to connect to: cache first, then a real scan."""
-    devices = {}
-
+def known_devices(use_cache):
+    """Seed the candidate list from the registry, then the local cache."""
+    devices = {addr: {"name": "CR-3"} for addr in DEVICE_REGISTRY}
     if use_cache:
-        cached = load_cache()
-        if cached:
-            print(f"Cache: {len(cached)} known address(es) in {CACHE_PATH.name}")
-            devices.update(cached)
-
-    if len(devices) < expected:
-        scanned = await scan_for_devices(expected - len(devices), timeout)
-        for addr, meta in scanned.items():
-            devices.setdefault(addr, meta)
-
+        for addr, meta in load_cache().items():
+            devices.setdefault(addr, {"name": meta.get("name", "CR-3")})
+    if devices:
+        print(f"Known addresses: {len(devices)} "
+              f"({len(DEVICE_REGISTRY)} from registry, cache "
+              f"{'on' if use_cache else 'off'})")
     return devices
 
 
@@ -202,20 +210,49 @@ async def connect_one(addr):
 
 
 async def connect_all(devices):
-    """Connect every device concurrently. Returns [(addr, Orphe)] for the winners."""
-    labels = [f"{unit_label(addr)} ({addr})" for addr in devices]
+    """Connect every given device concurrently. Returns ([(addr, Orphe)], [failed addr])."""
+    if not devices:
+        return [], []
+
     print(f"\nConnecting to {len(devices)} device(s) concurrently ...")
     results = await asyncio.gather(*(connect_one(addr) for addr in devices))
 
     connected, dead = [], []
-    for (addr, label), (orphe, err) in zip(zip(devices, labels), results):
+    for addr, (orphe, err) in zip(devices, results):
         if orphe is None:
-            print(f"  x {label}: {err}")
+            print(f"  x {unit_label(addr):18} {addr}: {err}")
             dead.append(addr)
         else:
-            print(f"  + {label}: connected")
+            print(f"  + {unit_label(addr):18} {addr}: connected")
             connected.append((addr, orphe))
     return connected, dead
+
+
+async def collect_units(args):
+    """Return ([(addr, Orphe)], {address: meta}) reaching up to args.expected units.
+
+    Two passes: the known addresses first (usually instant), then one scan for
+    whatever is still missing. Avoids the old behaviour where a single sleeping
+    unit cost a full connect timeout and the awake unit was never found.
+    """
+    devices = known_devices(use_cache=not args.rescan)
+    connected, dead = await connect_all(devices)
+    for addr in dead:
+        devices.pop(addr, None)
+
+    missing = args.expected - len(connected)
+    if missing > 0:
+        print(f"\n{missing} unit(s) still missing - scanning ...")
+        scanned = await scan_for_devices(missing, args.timeout)
+        connected_addrs = {addr for addr, _ in connected}
+        fresh = {addr: meta for addr, meta in scanned.items()
+                 if addr not in connected_addrs and addr not in devices}
+        if fresh:
+            devices.update(fresh)
+            more, _ = await connect_all(fresh)
+            connected.extend(more)
+
+    return connected, devices
 
 
 async def describe(addr, orphe):
@@ -270,31 +307,24 @@ async def disconnect_all(connected):
 # --------------------------------------------------------------------------- #
 async def run(args):
     try:
-        devices = await resolve_devices(args.expected, args.timeout, not args.rescan)
+        connected, devices = await collect_units(args)
     except BleakBluetoothNotAvailableError:
         print("Bluetooth is off or not permitted for this terminal. "
               "Turn Bluetooth on and allow the app under "
               "System Settings > Privacy & Security > Bluetooth.")
         return 2
 
-    if not devices:
-        print("\nNo ORPHE unit found. Press the button on each unit to wake it, "
+    if devices:
+        save_cache(devices)
+
+    if not connected:
+        print("\nNo ORPHE unit reachable. Press the button on each unit to wake it, "
               "make sure no phone app is holding the connection, then retry.")
         return 1
 
-    if len(devices) < args.expected:
-        print(f"\n! Only {len(devices)} of {args.expected} device(s) found - "
+    if len(connected) < args.expected:
+        print(f"\n! Only {len(connected)} of {args.expected} device(s) connected - "
               f"continuing with what is available.")
-    save_cache(devices)
-
-    connected, dead = await connect_all(devices)
-    for addr in dead:
-        devices.pop(addr, None)
-    save_cache(devices)  # drop stale cached addresses
-
-    if not connected:
-        print("\nCould not connect to any device.")
-        return 1
 
     try:
         for addr, orphe in connected:
@@ -313,9 +343,9 @@ def parse_args(argv=None):
     parser.add_argument("-n", "--expected", type=int, default=2,
                         help="how many units you expect (default: 2)")
     parser.add_argument("-t", "--timeout", type=float, default=30.0,
-                        help="max seconds to keep scanning (default: 30)")
+                        help="max seconds per scan pass (default: 30)")
     parser.add_argument("--rescan", action="store_true",
-                        help="ignore the cached addresses and scan from scratch")
+                        help="ignore the cached addresses when seeding, scan first")
     parser.add_argument("--identify", action="store_true",
                         help="blink each unit in turn to identify it physically")
     args = parser.parse_args(argv)
