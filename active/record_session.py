@@ -53,10 +53,12 @@ import argparse
 import asyncio
 import csv
 import json
+import bisect
 import statistics
 import sys
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 ACTIVE_DIR = Path(__file__).resolve().parent
 LEGACY_DIR = ACTIVE_DIR.parent / "legacy"
@@ -72,19 +74,29 @@ from connect_two_devices import (  # noqa: E402
 )
 from orphe_core import Orphe  # noqa: E402
 
-# `sample_in_packet` is SensorValuesData.payload index within the BLE packet
-# (0-3 for the v3 frame, always 0 for the v2 frame). The frame type itself is not
-# exposed by the callbacks; it can be inferred from the spacing of device_ms
-# (v3 = 5 ms apart, v2 = a small counter).
+# `serial` = the unit's packet counter (v3 only; 0 for v2 frames),
+# `sample_in_packet` = index within that packet (0-3 for v3, always 0 for v2).
+#
+# `device_ms` is what orphe_core derives for each sample, and it is NOT monotonic:
+# measured on hardware, one packet runs base+0, +14, +24, +29 ms while the next
+# packet starts at base+20, so the last samples of a packet sit *after* the next
+# packet's timestamp. The reliable part is the per-packet timestamp itself.
+# Sampling time is therefore reconstructed from `serial` and `sample_in_packet`
+# (see fit_clock), and device_ms is kept only as an audit trail.
+# v3 packs four samples per packet every ~20 ms, i.e. one sample per 5 ms. The
+# per-sample offsets that orphe_core reports are not usable (they overrun the
+# next packet), so spacing is rebuilt from this constant.
+SAMPLE_PERIOD_MS = 5.0
+
 RAW_COLUMNS = [
-    "seq", "sample_in_packet", "device_ms", "host_ms",
+    "seq", "serial", "sample_in_packet", "packet_ms", "device_ms", "host_ms",
     "ax", "ay", "az", "gx", "gy", "gz", "qw", "qx", "qy", "qz",
 ]
 FPS_COLUMNS = [
-    "frame", "t_rel_s", "host_ms", "device_ms", "src_seq",
+    "frame", "t_rel_s", "host_ms", "dev_index", "src_seq", "ndist_ms",
     "ax", "ay", "az", "gx", "gy", "gz", "qw", "qx", "qy", "qz",
 ]
-NUMERIC = RAW_COLUMNS[4:]
+NUMERIC = RAW_COLUMNS[6:]
 
 
 # --------------------------------------------------------------------------- #
@@ -98,7 +110,7 @@ class UnitRecorder:
     complete. Joining that way keeps one CSV row per sample instead of three.
     """
 
-    def __init__(self, address, orphe, raw_path):
+    def __init__(self, address, orphe, raw_path, t0_host):
         self.address = address
         self.label = unit_label(address)
         self.number = unit_number(address)
@@ -109,21 +121,30 @@ class UnitRecorder:
         self._writer.writerow(RAW_COLUMNS)
         self._seq = 0
         self._pending = None
-        self._t0_host = None
+        # shared session origin (same value for every unit): otherwise each unit
+        # would count from its own first packet and the two traces would be
+        # offset by the difference of their arrival times - tens of ms, which is
+        # most of a 60 fps frame.
+        self._t0_host = t0_host
         self.rows = 0
         self.first_device_ms = None
         self.last_device_ms = None
         self.dropped_packets = 0
 
     def _host_ms(self):
-        now = time.monotonic()
-        if self._t0_host is None:
-            self._t0_host = now
-        return (now - self._t0_host) * 1000.0
+        return (time.monotonic() - self._t0_host) * 1000.0
 
     def on_acc(self, acc):
+        sip = int(getattr(acc, "packet_number", 0))
+        if sip == 0 or self._packet_base is None:
+            # the first sample of a packet carries the packet's own timestamp;
+            # later samples carry offsets that overrun the next packet, so keep
+            # the base and rebuild spacing ourselves (SAMPLE_PERIOD_MS per slot).
+            self._packet_base = acc.timestamp
         self._pending = {
-            "sample_in_packet": getattr(acc, "packet_number", 0),
+            "serial": int(getattr(acc, "serial_number", 0) or 0),
+            "sample_in_packet": sip,
+            "packet_ms": self._packet_base,
             "device_ms": acc.timestamp,
             "host_ms": self._host_ms(),
             "ax": acc.x, "ay": acc.y, "az": acc.z,
@@ -141,7 +162,8 @@ class UnitRecorder:
         if "gx" not in p:
             p.update(gx=0.0, gy=0.0, gz=0.0)
         self._writer.writerow([
-            self._seq, p["sample_in_packet"], p["device_ms"], p["host_ms"],
+            self._seq, p["serial"], p["sample_in_packet"], p["packet_ms"],
+            p["device_ms"], p["host_ms"],
             p["ax"], p["ay"], p["az"], p["gx"], p["gy"], p["gz"],
             quat.w, quat.x, quat.y, quat.z,
         ])
@@ -209,34 +231,41 @@ async def capture(args):
     print(f"\nConnecting {len(targets)} unit(s) ...")
     results = await asyncio.gather(*(connect_one(a) for a in targets))
 
-    orphes, recorders = {}, []
+    orphes, recorders, infos = {}, [], {}
     for addr, (orphe, err) in zip(targets, results):
         if orphe is None:
             print(f"  x {unit_label(addr)}: {err}")
             continue
         orphes[addr] = orphe
-        info = await orphe.read_device_information()
-        rec = UnitRecorder(addr, orphe, session_dir / f"{unit_label(addr)}_raw.csv")
-        rec.attach()
-        rec.info = info
-        recorders.append(rec)
-        print(f"  + {unit_label(addr)} ({addr}) LR={info.lr}")
+        infos[addr] = await orphe.read_device_information()
+        print(f"  + {unit_label(addr)} ({addr}) LR={infos[addr].lr}")
 
-    if not recorders:
+    if not orphes:
         print("nothing connected")
         return 1
-
-    for r in recorders:
-        await r.orphe.start_sensor_values_notification()
 
     try:
         if args.sync_flash:
             print("\nSync flash (record the LEDs in the video):")
-            await sync_flash(recorders)
+            await sync_flash([SimpleNamespace(orphe=o, label=unit_label(a))
+                              for a, o in orphes.items()])
             await asyncio.sleep(1.0)
 
-        print(f"\nRecording {args.seconds:.1f}s ... (Ctrl+C to stop early)")
+        # t0 is the shared origin for the whole session: frame 0 of the fps grid
+        # is this instant, for every unit. Start every stream right after it.
+        t0_host = time.monotonic()
         t_start = time.time()
+        for addr, orphe in orphes.items():
+            rec = UnitRecorder(addr, orphe,
+                               session_dir / f"{unit_label(addr)}_raw.csv",
+                               t0_host=t0_host)
+            rec.attach()
+            rec.info = infos[addr]
+            recorders.append(rec)
+        for r in recorders:
+            await r.orphe.start_sensor_values_notification()
+
+        print(f"\nRecording {args.seconds:.1f}s ... (Ctrl+C to stop early)")
         try:
             await asyncio.sleep(args.seconds)
         except asyncio.CancelledError:
@@ -263,6 +292,7 @@ async def capture(args):
         "wall_clock_start": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t_start)),
         "wall_clock_end": time.strftime("%Y-%m-%dT%H:%M:%S", time.localtime(t_end)),
         "sync_flash": bool(args.sync_flash),
+        "interp": args.interp,
         "units": [
             {
                 "label": r.label,
@@ -281,7 +311,8 @@ async def capture(args):
     (session_dir / "meta.json").write_text(json.dumps(meta, indent=2) + "\n")
 
     print()
-    resample_session(session_dir, args.fps, tolerance=args.tolerance)
+    resample_session(session_dir, args.fps,
+                     tolerance=args.tolerance, interp=args.interp)
     print(f"\nSession: {session_dir}")
     return 0
 
@@ -294,31 +325,100 @@ def load_raw(path):
         return list(csv.DictReader(fh))
 
 
-def fit_clock(rows):
-    """Least-squares fit host_ms = a * seq + b over the whole capture.
+def sample_axis(row, basis):
+    """Sample time on the chosen device axis (before the linear fit)."""
+    if basis == "device_pkt":
+        return float(row["packet_ms"]) + SAMPLE_PERIOD_MS * float(row["sample_in_packet"])
+    if basis == "serial":
+        return float(row["serial"]) * 4 + float(row["sample_in_packet"])
+    if basis == "device_ms":
+        return float(row["device_ms"])
+    return float(row["seq"])
 
-    Sample index is monotonic by construction, so this models the real sample
-    period and averages out the BLE burst jitter (packets land every ~20 ms, so
-    raw arrival times alone are far too coarse to cut into 30 fps frames).
+
+def fit_clock(rows):
+    """Least-squares fit host_ms = a * x + b for one unit.
+
+    `x` is the device clock when it behaves like a clock (v3 frames), because
+    that makes the fit immune to lost packets: a dropped packet removes a row
+    without moving the time axis, so the rest of the recording is not shifted.
+    For v2 frames - whose "timestamp" is a counter, not a clock - and for
+    anything non-monotonic we fall back to the sample index.
+
+    The residual RMS says how much the arrivals wander around the fitted line
+    (BLE bursts). It does not directly limit the fps grid: what matters there is
+    the distance from a grid point to the nearest sample, which is reported per
+    frame as ndist_ms.
     """
     n = len(rows)
     if n < 2:
         return None
-    xs = [float(r["seq"]) for r in rows]
-    ys = [float(r["host_ms"]) for r in rows]
-    mx, my = statistics.fmean(xs), statistics.fmean(ys)
-    sxx = sum((x - mx) ** 2 for x in xs)
+    hosts = [float(r["host_ms"]) for r in rows]
+    seqs = [float(r["seq"]) for r in rows]
+    devs = [float(r["device_ms"]) for r in rows]
+
+    def non_decreasing(values):
+        return all(b >= a for a, b in zip(values, values[1:]))
+
+    host_span = hosts[-1] - hosts[0]
+
+    # Best: the device's own packet clock. Packet timestamps are 1 ms resolved and
+    # do not move with BLE jitter, so the fitted line is the true sample spacing.
+    basis, xs, packet_rows = "seq", seqs, []
+    bases = [r.get("packet_ms") for r in rows]
+    if bases and all(x not in (None, "") for x in bases):
+        base_vals = [float(x) for x in bases]
+        if non_decreasing(base_vals) and base_vals[-1] > base_vals[0]:
+            dev_span = base_vals[-1] - base_vals[0]
+            if host_span > 0 and abs(dev_span - host_span) <= 0.25 * host_span:
+                basis, xs = "device_pkt", base_vals
+                packet_rows = [i for i, r in enumerate(rows)
+                               if float(r["sample_in_packet"]) == 0.0]
+
+    # Next best: serial * 4 + sample_in_packet - monotonic and does not advance
+    # on lost packets, unlike the row index.
+    if basis == "seq":
+        serials = [r.get("serial") for r in rows]
+        if serials and all(x not in (None, "") for x in serials):
+            idx = [float(r["serial"]) * 4 + float(r["sample_in_packet"]) for r in rows]
+            if non_decreasing(idx) and idx[-1] > idx[0]:
+                basis, xs = "serial", idx
+    if basis == "seq" and non_decreasing(devs):
+        host_span = hosts[-1] - hosts[0]
+        dev_span = devs[-1] - devs[0]
+        if host_span > 0 and abs(dev_span - host_span) <= 0.25 * host_span:
+            basis, xs = "device_ms", devs
+
+    # Fit on packet-start rows only when using the packet clock: the four samples
+    # of a packet share one timestamp, so including them would fake precision.
+    fit_pairs = [(xs[i], hosts[i]) for i in packet_rows] if basis == "device_pkt" \
+        else list(zip(xs, hosts))
+    if len(fit_pairs) < 2:
+        return None
+    mx, my = statistics.fmean(x for x, _ in fit_pairs), statistics.fmean(y for _, y in fit_pairs)
+    sxx = sum((x - mx) ** 2 for x, _ in fit_pairs)
     if sxx == 0:
         return None
-    a = sum((x - mx) * (y - my) for x, y in zip(xs, ys)) / sxx
+    a = sum((x - mx) * (y - my) for x, y in fit_pairs) / sxx
     b = my - a * mx
-    resid = [y - (a * x + b) for x, y in zip(xs, ys)]
-    rms = (sum(r * r for r in resid) / n) ** 0.5
-    return {"slope_ms": a, "offset_ms": b, "rms_ms": rms, "n": n}
+    resid = [y - (a * x + b) for x, y in fit_pairs]
+    rms = (sum(r * r for r in resid) / len(fit_pairs)) ** 0.5
+    first = a * sample_axis(rows[0], basis) + b
+    last = a * sample_axis(rows[-1], basis) + b
+    span = last - first
+    return {"a": a, "b": b, "rms_ms": rms, "basis": basis, "n": n,
+            "fit_points": len(fit_pairs),
+            "first_ms": first, "last_ms": last,
+            "hz": (n - 1) / (span / 1000.0) if span > 0 else 0.0}
 
 
-def resample_session(session_dir, fps, tolerance=0.5):
-    """Project every unit's raw stream onto one shared fps grid."""
+def resample_session(session_dir, fps, tolerance=0.5, interp="linear"):
+    """Project every unit's raw stream onto one shared fps grid.
+
+    Frame k sits at k / fps seconds after the session origin (t0 taken in
+    capture()), which is the instant recording started - so frame k is the
+    sample the video frame k should be paired with.
+    """
     session_dir = Path(session_dir)
     raw_files = sorted(session_dir.glob("*_raw.csv"))
     if not raw_files:
@@ -346,76 +446,111 @@ def resample_session(session_dir, fps, tolerance=0.5):
     usable, broken = [], []
     for u in units:
         fit = u["fit"]
-        hz = 1000.0 / fit["slope_ms"] if fit["slope_ms"] else 0.0
-        if len(u["rows"]) < 10 or not (10.0 <= hz <= 2000.0):
+        if len(u["rows"]) < 10 or not (10.0 <= fit["hz"] <= 2000.0):
             broken.append(u)
         else:
-            u["hz"] = hz
             usable.append(u)
     for u in broken:
-        print(f"  ! {u['name']}: only {len(u['rows'])} sample(s) - excluded "
-              f"(link died?); its fps file will be empty")
+        print(f"  ! {u['name']}: only {len(u['rows'])} sample(s), "
+              f"{u['fit']['hz']:.0f} Hz - excluded (link died?); "
+              f"its fps file will be empty")
 
     if not usable:
         print("no unit produced enough data to resample")
         return {}
 
-    # Shared grid: every unit on one clock, spanning the longest capture (union,
-    # not intersection) so a short trace becomes blank frames, not a short video.
-    firsts = [u["fit"]["offset_ms"] for u in usable]
-    lasts = [u["fit"]["slope_ms"] * (len(u["rows"]) - 1) + u["fit"]["offset_ms"]
-             for u in usable]
-    g_start = max(0.0, max(firsts))
-    g_end = max(lasts)
-    frames = max(0, int((g_end - g_start) / period_ms) + 1)
-    print(f"Grid: {frames} frames @ {fps} fps "
-          f"({(frames / fps if fps else 0):.2f}s window, tolerance {tolerance * period_ms:.1f} ms)")
+    # Union grid: frame 0 is the session origin, the end is the longest capture.
+    # A short trace becomes blank frames instead of shortening the video.
+    g_end = max(u["fit"]["last_ms"] for u in usable)
+    frames = max(1, int(g_end / period_ms) + 1)
+    print(f"Grid: {frames} frames @ {fps:g} fps ({frames / fps:.2f}s from session start, "
+          f"tolerance {tolerance * period_ms:.1f} ms, interp={interp})")
 
     summary = {}
     for u in usable:
         rows, fit = u["rows"], u["fit"]
-        fitted = [(fit["slope_ms"] * float(r["seq"]) + fit["offset_ms"], r) for r in rows]
-        fitted.sort(key=lambda t: t[0])
-        times = [t for t, _ in fitted]
+        def axis_value(r):
+            return sample_axis(r, fit["basis"])
 
-        import bisect
+        # keep rows aligned with their fitted times
+        pairs = sorted((fit["a"] * axis_value(r) + fit["b"], r) for r in rows)
+        times = [t for t, _ in pairs]
+
         out_path = session_dir / f"{u['name']}_{fps:g}fps.csv"
         missing = 0
+        gap = 0
+        max_gap = 0
+        dists = []
         with open(out_path, "w", newline="") as fh:
             writer = csv.writer(fh)
             writer.writerow(FPS_COLUMNS)
             for k in range(frames):
-                t = g_start + k * period_ms
+                t = k * period_ms
                 i = bisect.bisect_left(times, t)
-                best = None
+                nearest = None
                 for j in (i - 1, i):
                     if 0 <= j < len(times):
-                        if best is None or abs(times[j] - t) < abs(best[0] - t):
-                            best = (times[j], fitted[j][1])
-                if best is None or abs(best[0] - t) > tolerance * period_ms:
-                    missing += 1
-                    writer.writerow([k, f"{k / fps:.4f}", f"{t:.3f}", "", ""] + [""] * 10)
-                    continue
-                r = best[1]
-                writer.writerow([k, f"{k / fps:.4f}", f"{t:.3f}", r["device_ms"], r["seq"]]
-                                + [r[c] for c in NUMERIC])
+                        if nearest is None or abs(times[j] - t) < abs(times[nearest] - t):
+                            nearest = j
 
-        coverage = 100.0 * (frames - missing) / frames if frames else 0.0
+                row = None
+                dist = None
+                src = ""
+                dev_out = None
+                if (interp == "linear" and 0 < i < len(times)
+                        and times[i] - times[i - 1] <= 2 * tolerance * period_ms):
+                    t_lo, t_hi = times[i - 1], times[i]
+                    w = 0.0 if t_hi == t_lo else (t - t_lo) / (t_hi - t_lo)
+                    lo, hi = pairs[i - 1][1], pairs[i][1]
+                    row = {c: float(lo[c]) + (float(hi[c]) - float(lo[c])) * w
+                           for c in NUMERIC}
+                    dev_out = axis_value(lo) + (axis_value(hi) - axis_value(lo)) * w
+                    dist = min(t - t_lo, t_hi - t)
+                    src = lo["seq"]
+
+                if row is None and nearest is not None and abs(times[nearest] - t) <= tolerance * period_ms:
+                    r = pairs[nearest][1]
+                    row = {c: float(r[c]) for c in NUMERIC}
+                    dev_out = axis_value(r)
+                    dist = abs(times[nearest] - t)
+                    src = r["seq"]
+
+                if row is None:
+                    missing += 1
+                    gap += 1
+                    max_gap = max(max_gap, gap)
+                    writer.writerow([k, f"{k / fps:.4f}", f"{t:.3f}", "", "", ""] + [""] * 10)
+                    continue
+
+                gap = 0
+                dists.append(dist)
+                writer.writerow([k, f"{k / fps:.4f}", f"{t:.3f}",
+                                 f"{dev_out:.3f}", src, f"{dist:.3f}"]
+                                + [f"{row[c]:.6f}" for c in NUMERIC])
+
+        coverage = 100.0 * (frames - missing) / frames
         summary[u["name"]] = {
-            "frames": frames, "missing": missing, "coverage_pct": round(coverage, 2),
+            "frames": frames, "missing": missing,
+            "coverage_pct": round(coverage, 2),
+            "max_gap_frames": max_gap,
+            "ndist_ms_mean": round(statistics.fmean(dists), 3) if dists else None,
+            "ndist_ms_max": round(max(dists), 3) if dists else None,
+            "fit_basis": fit["basis"],
+            "fit_rms_ms": round(fit["rms_ms"], 2),
+            "measured_hz": round(fit["hz"], 2),
         }
         print(f"  {u['name']}: {len(rows)} raw samples "
-              f"({fit['slope_ms']:.3f} ms/sample = {u['hz']:.1f} Hz, "
-              f"fit residual RMS {fit['rms_ms']:.2f} ms) "
-              f"-> {frames - missing}/{frames} frames filled ({coverage:.1f}%)")
+              f"({fit['hz']:.1f} Hz, fit on {fit['basis']}, RMS {fit['rms_ms']:.2f} ms) "
+              f"-> {frames - missing}/{frames} frames ({coverage:.1f}%), "
+              f"max gap {max_gap}, nearest sample within "
+              f"{summary[u['name']]['ndist_ms_max']} ms")
         if coverage < 90.0:
             print(f"      ! {u['name']} covers only {coverage:.1f}% of the grid - "
                   f"check its link before trusting the pairing")
 
     (session_dir / f"resample_{fps:g}fps.json").write_text(
-        json.dumps({"fps": fps, "tolerance_frames": tolerance,
-                    "grid_start_ms": round(g_start, 3),
-                    "grid_end_ms": round(g_end, 3),
+        json.dumps({"fps": fps, "interp": interp, "tolerance_frames": tolerance,
+                    "grid_frames": frames,
                     "units": summary}, indent=2) + "\n")
     return summary
 
@@ -426,8 +561,9 @@ def resample_session(session_dir, fps, tolerance=0.5):
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(
         description="Record both ORPHE units and resample them to a camera fps grid.")
-    parser.add_argument("--fps", type=float, default=30.0,
-                        help="target frame rate of the output grid (default: 30)")
+    parser.add_argument("--fps", type=float, default=60.0,
+                        help="target frame rate of the output grid; default 60 = "
+                             "iPhone 13 video")
     parser.add_argument("--seconds", type=float, default=10.0,
                         help="recording length in seconds (default: 10)")
     parser.add_argument("--units", type=int, default=2,
@@ -436,6 +572,10 @@ def parse_args(argv=None):
                         help="output directory (default: recordings/)")
     parser.add_argument("--sync-flash", action="store_true",
                         help="blink both LEDs before recording as a video sync marker")
+    parser.add_argument("--interp", choices=("linear", "nearest"), default="linear",
+                        help="how to fill a grid frame: linear interpolation between "
+                             "the two bracketing samples, or the nearest sample "
+                             "(default: linear)")
     parser.add_argument("--tolerance", type=float, default=0.5,
                         help="max distance to the nearest sample, in frames "
                              "(default: 0.5 = half a frame)")
@@ -454,7 +594,8 @@ def parse_args(argv=None):
 def main(argv=None):
     args = parse_args(argv)
     if args.resample_only:
-        resample_session(args.resample_only, args.fps, tolerance=args.tolerance)
+        resample_session(args.resample_only, args.fps,
+                         tolerance=args.tolerance, interp=args.interp)
         return 0
     try:
         return asyncio.run(capture(args))
