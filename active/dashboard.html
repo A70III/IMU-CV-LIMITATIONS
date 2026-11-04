@@ -1,0 +1,278 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORPHE CORE — live sensor stream</title>
+<!--
+  Served by live_dashboard.py (same directory). Edit and reload the page: the
+  server re-reads this file on every request, no restart needed.
+
+  Layout per unit:
+    sensors        acc [g], |acc|, gyro [°/s], quat, measured rate, counters
+    chart          acc x / y / z over a fixed time window
+    device info    battery, LR/REC/auto-run, LED, log, ranges, MTU, RSSI
+
+  The "nominal" rate in the header is a *static* figure you set by hand: it
+  scales the chart's time axis and gives the measured rate something to be
+  compared against. It does not change what the units send.
+-->
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 22px 24px 40px; background: #f5f6f8; color: #1f2328;
+         font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  header { display: flex; align-items: baseline; gap: 16px; flex-wrap: wrap;
+           margin-bottom: 6px; }
+  h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: .03em; }
+  #status { font-size: 12px; color: #57606a; }
+  #status.live { color: #1a7f37; font-weight: 600; }
+  #status.down { color: #cf222e; font-weight: 600; }
+  .config { display: flex; align-items: center; gap: 8px; font-size: 12px;
+            color: #57606a; margin: 0 0 18px; }
+  .config input { width: 74px; padding: 3px 6px; font: inherit; font-size: 12px;
+                  color: #1f2328; background: #fff; border: 1px solid #d0d7de;
+                  border-radius: 6px; text-align: right; }
+  .config input:focus { outline: 2px solid #0969da; outline-offset: -1px; }
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(430px, 1fr));
+          gap: 18px; align-items: start; }
+  .card { background: #fff; border: 1px solid #d8dee4; border-radius: 10px;
+          padding: 16px 18px; box-shadow: 0 1px 2px rgba(31,35,40,.06);
+          transition: box-shadow .25s, border-color .25s; }
+  .card.stale { border-color: #cf222e; box-shadow: 0 0 0 2px #ffcecb inset; }
+  .card h2 { font-size: 14px; margin: 0 0 1px; letter-spacing: .07em;
+             text-transform: uppercase; color: #1f2328; }
+  .card h2 small { font-size: 11px; font-weight: 400; letter-spacing: 0;
+                   color: #6e7781; text-transform: none; margin-left: 8px; }
+  .addr { font-size: 11px; color: #6e7781; margin-bottom: 10px; word-break: break-all; }
+  .badges { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  .badge { font-size: 11px; padding: 2px 9px; border-radius: 999px;
+           border: 1px solid #d0d7de; background: #f6f8fa; color: #57606a; }
+  .badge.on { color: #116329; border-color: #a6e3b6; background: #dafbe1; }
+  .badge.warn { color: #7d4e00; border-color: #f0c36d; background: #fff8c5; }
+  .badge.off { color: #a40e26; border-color: #ff8182; background: #ffebe9; }
+  section { border-top: 1px solid #eaeef2; padding-top: 10px; margin-top: 4px; }
+  section:first-of-type { border-top: 0; padding-top: 0; }
+  h3 { font-size: 11px; margin: 0 0 6px; letter-spacing: .08em;
+       text-transform: uppercase; color: #6e7781; font-weight: 600; }
+  .kv { display: grid; grid-template-columns: max-content 1fr;
+        column-gap: 12px; row-gap: 2px; font-size: 12.5px; }
+  .kv .k { color: #6e7781; }
+  .kv .v { font-variant-numeric: tabular-nums; }
+  canvas { width: 100%; height: 108px; display: block; margin: 12px 0 2px;
+           background: #fbfcfd; border: 1px solid #eaeef2; border-radius: 6px; }
+  .legend { font-size: 11px; color: #6e7781; display: flex; gap: 14px;
+            justify-content: space-between; }
+  .legend i { font-style: normal; }
+  .wait { color: #6e7781; padding: 34px 0; }
+  .drop-hot { color: #cf222e; font-weight: 600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>ORPHE CORE — live sensor stream</h1>
+  <span id="status">connecting…</span>
+</header>
+<div class="config">
+  <label for="hz">nominal rate</label>
+  <input id="hz" type="number" min="1" max="2000" step="1" value="200">
+  <span>Hz (static, scales the chart time axis)</span>
+</div>
+<div id="grid" class="grid"></div>
+<div id="wait" class="wait">Waiting for a unit — press its button to wake it.</div>
+<script>
+const HISTORY = 150;          // points kept per trace
+const STALE_MS = 1500;
+const cards = new Map();      // address -> {el, canvas, hist}
+const gridEl = document.getElementById('grid');
+const waitBox = document.getElementById('wait');
+const statusEl = document.getElementById('status');
+const hzInput = document.getElementById('hz');
+
+const FIELDS = [
+  ['acc [g]', 'acc'], ['|acc|', 'amag'], ['gyro [°/s]', 'gyro'],
+  ['quat w x y z', 'quat'], ['measured rate', 'rate'], ['samples', 'samples'],
+  ['lost packets', 'lost'], ['link drops', 'drops'],
+];
+const DEV_FIELDS = [
+  ['battery', 'battery'], ['LR · REC · auto-run', 'flags'],
+  ['LED', 'led'], ['log H/L', 'log'], ['acc range', 'arange'],
+  ['gyro range', 'grange'], ['MTU', 'mtu'], ['RSSI', 'rssi'],
+];
+
+// ---- static nominal rate (persisted in the browser) -----------------------
+function nominalHz() {
+  const v = Number(hzInput.value);
+  return Number.isFinite(v) && v > 0 ? v : 200;
+}
+function storedHz() {
+  try {
+    const v = Number(localStorage.getItem('orphe.nominal_hz'));
+    return Number.isFinite(v) && v > 0 ? v : null;
+  } catch (e) { return null; }
+}
+function applyHz() {
+  try { localStorage.setItem('orphe.nominal_hz', String(nominalHz())); } catch (e) {}
+  for (const card of cards.values()) draw(card);
+}
+const savedHz = storedHz();
+if (savedHz) hzInput.value = savedHz;
+hzInput.addEventListener('input', applyHz);
+
+// ---- cards ---------------------------------------------------------------
+function kv(rows) {
+  return '<div class="kv">' + rows.map(([k, f]) =>
+    `<span class="k">${k}</span><span class="v" data-f="${f}">—</span>`).join('') +
+    '</div>';
+}
+
+function buildCard(u) {
+  const el = document.createElement('div');
+  el.className = 'card';
+  el.innerHTML = `
+    <h2>UNIT ${u.number ?? '?'}<small>เครื่อง ${u.number ?? '?'}</small></h2>
+    <div class="addr">${u.label} · ${u.address}</div>
+    <div class="badges">
+      <span class="badge link">link</span>
+      <span class="badge flow">flow</span>
+      <span class="badge battery">battery</span>
+    </div>
+    <section><h3>sensors</h3>${kv(FIELDS)}</section>
+    <canvas width="760" height="216"></canvas>
+    <div class="legend">
+      <span><i style="color:#0969da">acc x</i>
+        <i style="color:#1a7f37">acc y</i>
+        <i style="color:#bc4c00">acc z</i></span>
+      <span class="span-label">—</span>
+    </div>
+    <section style="margin-top:12px"><h3>device information</h3>${kv(DEV_FIELDS)}</section>`;
+  gridEl.appendChild(el);
+  return { el, canvas: el.querySelector('canvas'), hist: { x: [], y: [], z: [] } };
+}
+
+// ---- chart ---------------------------------------------------------------
+function draw(card) {
+  const c = card.canvas, ctx = c.getContext('2d');
+  const w = c.width, h = c.height;
+  const hz = nominalHz();
+  ctx.clearRect(0, 0, w, h);
+
+  // grid: one line per 0.25 s at the nominal rate
+  const secPerPoint = 1 / hz;
+  const windowSec = HISTORY * secPerPoint;
+  ctx.strokeStyle = '#eaeef2';
+  ctx.lineWidth = 1;
+  for (let t = 0; t <= windowSec; t += 0.25) {
+    const x = w - (t / windowSec) * w;
+    ctx.beginPath(); ctx.moveTo(x, 0); ctx.lineTo(x, h); ctx.stroke();
+  }
+  const mid = h / 2;
+  ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(w, mid); ctx.stroke();
+
+  // scale to the visible range so small movements stay readable
+  let peak = 0.4;
+  for (const k of ['x', 'y', 'z']) {
+    for (const v of card.hist[k]) peak = Math.max(peak, Math.abs(v));
+  }
+  const scale = (h / 2 - 8) / peak;
+  const colors = { x: '#0969da', y: '#1a7f37', z: '#bc4c00' };
+  for (const k of ['x', 'y', 'z']) {
+    const data = card.hist[k];
+    if (data.length < 2) continue;
+    ctx.strokeStyle = colors[k];
+    ctx.lineWidth = 1.6;
+    ctx.beginPath();
+    data.forEach((v, i) => {
+      const px = (i / (HISTORY - 1)) * w;
+      const py = mid - v * scale;
+      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
+    });
+    ctx.stroke();
+  }
+
+  const span = card.el.querySelector('.span-label');
+  span.textContent = `${windowSec.toFixed(2)} s @ ${hz} Hz`;
+}
+
+const fmt = (v, d = 2) => (v >= 0 ? ' ' : '') + v.toFixed(d);
+
+function setField(el, name, text) {
+  const node = el.querySelector(`[data-f="${name}"]`);
+  if (node) node.textContent = text;
+}
+
+// ---- render --------------------------------------------------------------
+function render(snap) {
+  waitBox.style.display = snap.units.length ? 'none' : 'block';
+
+  for (const u of snap.units) {
+    let card = cards.get(u.address);
+    if (!card) { card = buildCard(u); cards.set(u.address, card); }
+    const el = card.el;
+
+    const stale = !u.connected || u.age_ms === null || u.age_ms > STALE_MS;
+    el.classList.toggle('stale', stale);
+
+    const [ax, ay, az] = u.acc;
+    setField(el, 'acc', `${fmt(ax)}, ${fmt(ay)}, ${fmt(az)}`);
+    setField(el, 'amag', Math.hypot(ax, ay, az).toFixed(3) + ' g');
+    setField(el, 'gyro', u.gyro.map(v => fmt(v, 1)).join(', '));
+    setField(el, 'quat', u.quat.map(v => v.toFixed(3)).join(' '));
+    setField(el, 'rate', `${u.rate.toFixed(1)} Hz`);
+    setField(el, 'samples', u.samples);
+    setField(el, 'lost', u.lost);
+    const drops = el.querySelector('[data-f="drops"]');
+    drops.textContent = u.drops;
+    drops.classList.toggle('drop-hot', u.drops > 0);
+
+    setField(el, 'battery', `${u.battery_text} (raw ${u.battery})`);
+    setField(el, 'flags', `${u.lr} · ${u.rec} · ${u.auto_run}`);
+    setField(el, 'led', u.led);
+    setField(el, 'log', `${u.log_high} / ${u.log_low}`);
+    setField(el, 'arange', u.acc_range === null ? '?' : `±${u.acc_range} g`);
+    setField(el, 'grange', u.gyro_range === null ? '?' : `±${u.gyro_range} °/s`);
+    setField(el, 'mtu', u.mtu);
+    setField(el, 'rssi', u.rssi === null ? '—' : `${u.rssi} dBm`);
+
+    const link = el.querySelector('.link');
+    link.className = 'badge link ' + (u.connected ? 'on' : 'off');
+    link.textContent = u.connected ? 'link ok' : 'link down';
+
+    const flow = el.querySelector('.flow');
+    flow.className = 'badge flow ' + (stale ? 'off' : 'on');
+    flow.textContent = stale ? 'no data' : 'streaming';
+
+    const bat = el.querySelector('.battery');
+    const bclass = u.battery_text === 'HIGH' ? 'on'
+                 : u.battery_text === 'MID' ? 'warn' : 'off';
+    bat.className = 'badge battery ' + bclass;
+    bat.textContent = 'battery ' + u.battery_text;
+
+    if (!stale) {
+      card.hist.x.push(ax); card.hist.y.push(ay); card.hist.z.push(az);
+      for (const k of ['x', 'y', 'z']) {
+        if (card.hist[k].length > HISTORY) card.hist[k].shift();
+      }
+      draw(card);
+    }
+  }
+
+  const live = snap.units.filter(u => u.connected && u.age_ms !== null
+                                      && u.age_ms <= STALE_MS).length;
+  const drops = snap.units.reduce((a, u) => a + u.drops, 0);
+  statusEl.className = live ? 'live' : 'down';
+  statusEl.textContent = live
+    ? `${live}/${snap.units.length} streaming · ${drops} link drop(s) · up ${snap.uptime_s}s`
+    : `no live data · ${drops} link drop(s) — press a unit's button`;
+}
+
+// ---- stream --------------------------------------------------------------
+const es = new EventSource('/events');
+es.onmessage = (e) => render(JSON.parse(e.data));
+es.onerror = () => {
+  statusEl.className = 'down';
+  statusEl.textContent = 'server connection lost — retrying…';
+};
+</script>
+</body>
+</html>

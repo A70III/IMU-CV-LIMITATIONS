@@ -86,28 +86,34 @@ SETTLE_SEC = 2.0
 # this table. `orphe_devices.json` (the scan cache) is local and gitignored;
 # this table is the committed source of truth.
 #
+# `number` is the label the hardware carries on the bench ("เครื่อง 1" = unit 1).
+# It is a naming decision, not a measurement: unit 1 is the LR=3 unit, unit 2 is
+# the LR=2 unit.
+#
 # `lr` is the value the unit reports in its device-information block. The two
 # units differ (2 vs 3), which makes it the cheapest way to tell them apart
 # without blinking. What LR *means* - left/right, mounting side, something
 # else - is deliberately NOT decided yet, so `role` stays None. Set it when the
 # experiment settles on a definition; nothing else in this file depends on it.
 DEVICE_REGISTRY = {
-    "4DCB8401-F9C9-FF00-4D8A-898312679635": {
-        "label": "unit_a",
-        "lr": 2,
+    "ED7B693F-B015-CDF7-E6A7-6905EF68002A": {
+        "label": "unit_1",
+        "number": 1,
+        "lr": 3,
         "role": None,  # TODO: assign once the role vocabulary is defined
     },
-    "ED7B693F-B015-CDF7-E6A7-6905EF68002A": {
-        "label": "unit_b",
-        "lr": 3,
+    "4DCB8401-F9C9-FF00-4D8A-898312679635": {
+        "label": "unit_2",
+        "number": 2,
+        "lr": 2,
         "role": None,  # TODO: assign once the role vocabulary is defined
     },
 }
 
 # Placeholder for the flag LR is expected to carry. Keep as raw numbers until
 # the vocabulary exists, so the scripts do not bake in a guess.
-LR_UNIT_A = DEVICE_REGISTRY["4DCB8401-F9C9-FF00-4D8A-898312679635"]["lr"]
-LR_UNIT_B = DEVICE_REGISTRY["ED7B693F-B015-CDF7-E6A7-6905EF68002A"]["lr"]
+LR_UNIT_1 = DEVICE_REGISTRY["ED7B693F-B015-CDF7-E6A7-6905EF68002A"]["lr"]
+LR_UNIT_2 = DEVICE_REGISTRY["4DCB8401-F9C9-FF00-4D8A-898312679635"]["lr"]
 
 
 def unit_label(address):
@@ -116,6 +122,12 @@ def unit_label(address):
     if entry:
         return entry["label"]
     return f"unit_{address[:8]}"
+
+
+def unit_number(address):
+    """Bench number of a unit (1-based), or None if the address is unknown."""
+    entry = DEVICE_REGISTRY.get(address)
+    return entry.get("number") if entry else None
 
 
 def registry_entry(address):

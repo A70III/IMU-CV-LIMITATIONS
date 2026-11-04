@@ -4,8 +4,9 @@ Live web dashboard for the two ORPHE CORE units.
 Streams accelerometer / gyroscope / quaternion values plus each unit's device
 information into a browser page, in real time, over Server-Sent Events.
 
-No new dependencies: the HTTP server is stdlib (`http.server`), the page is a
-single embedded HTML string, and the BLE side reuses `legacy/orphe_core.py` via
+No new dependencies: the HTTP server is stdlib (`http.server`), the page lives
+next to this file as `dashboard.html` (served fresh on every request, so editing
+it needs no restart), and the BLE side reuses `legacy/orphe_core.py` via
 `connect_two_devices.py` (registry, concurrent connect, robust scanning).
 
 Usage
@@ -14,6 +15,7 @@ Usage
     .venv/bin/python active/live_dashboard.py -n 1            # only one unit
     .venv/bin/python active/live_dashboard.py --port 9000 --no-browser
     .venv/bin/python active/live_dashboard.py --led           # light both LEDs while streaming
+    .venv/bin/python active/live_dashboard.py --hz 100        # static nominal rate shown in the UI
 
 Then open http://127.0.0.1:8765/ (it opens itself unless --no-browser).
 
@@ -55,11 +57,17 @@ from connect_two_devices import (  # noqa: E402
     known_devices,
     scan_for_devices,
     unit_label,
+    unit_number,
 )
 from orphe_core import Orphe  # noqa: E402
 
 DEFAULT_PORT = 8765
 DEFAULT_UNITS = 2
+# Static nominal sample rate used to scale the chart's time axis in the UI. It is
+# a display setting, not something we push to the units: they stream at their own
+# fixed rate (v3 = 4 samples per packet at ~50 packets/s = ~200 Hz).
+DEFAULT_NOMINAL_HZ = 200
+PAGE_PATH = ACTIVE_DIR / "dashboard.html"
 RETRY_SEC = 4.0            # how often the manager retries a missing unit
 STALE_SEC = 1.5            # UI marks a unit stale after this long without samples
 PUSH_MIN_INTERVAL = 0.03   # cap SSE pushes at ~33 Hz
@@ -83,12 +91,13 @@ class Store:
         self.started = time.monotonic()
 
     # -- called from the asyncio (BLE) thread ------------------------------ #
-    def register(self, address, label, info, mtu):
+    def register(self, address, label, number, info, mtu):
         with self._lock:
             unit = self._units.setdefault(address, {})
             unit.update({
                 "address": address,
                 "label": label,
+                "number": number,
                 "connected": False,
                 "acc": (0.0, 0.0, 0.0),
                 "gyro": (0.0, 0.0, 0.0),
@@ -182,6 +191,7 @@ class Store:
                 age = now - unit["last_seen"] if unit["last_seen"] else None
                 units.append({
                     "label": unit["label"],
+                    "number": unit["number"],
                     "address": unit["address"],
                     "connected": unit["connected"],
                     "acc": list(unit["acc"]),
@@ -251,7 +261,8 @@ class Hub:
     async def attach(self, address, orphe):
         info = await self.read_info(orphe)
         label = unit_label(address)
-        STORE.register(address, label, info, orphe.client.mtu_size)
+        STORE.register(address, label, unit_number(address), info,
+                       orphe.client.mtu_size)
         STORE.set_connected(address, True)
 
         # SensorValuesData fires these once per sample; the v3 format packs four
@@ -432,9 +443,24 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         path = self.path.split("?")[0]
         if path in ("/", "/index.html"):
-            body = PAGE.encode()
+            try:
+                body = PAGE_PATH.read_bytes()
+            except OSError as exc:
+                self.send_error(500, f"cannot read {PAGE_PATH.name}: {exc}")
+                return
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        elif path == "/config":
+            body = json.dumps({
+                "nominal_hz": NOMINAL_HZ,
+                "expected_units": EXPECTED_UNITS,
+            }).encode()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -479,6 +505,10 @@ class Handler(BaseHTTPRequestHandler):
 
 SERVER_STOPPING = threading.Event()
 
+# Filled in by run() before the server starts; read by Handler for /config.
+NOMINAL_HZ = DEFAULT_NOMINAL_HZ
+EXPECTED_UNITS = DEFAULT_UNITS
+
 
 def start_server(port):
     httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
@@ -488,233 +518,20 @@ def start_server(port):
 
 
 # --------------------------------------------------------------------------- #
-# the page
-# --------------------------------------------------------------------------- #
-PAGE = r"""<!doctype html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>ORPHE CORE live</title>
-<style>
-  :root { color-scheme: light; }
-  * { box-sizing: border-box; }
-  body { margin: 0; padding: 22px 24px 40px; background: #f5f6f8; color: #1f2328;
-         font: 14px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
-  header { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap;
-           margin-bottom: 18px; }
-  h1 { font-size: 16px; margin: 0; font-weight: 700; letter-spacing: .03em; }
-  #status { font-size: 12px; color: #57606a; }
-  #status.live { color: #1a7f37; font-weight: 600; }
-  #status.down { color: #cf222e; font-weight: 600; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(430px, 1fr));
-          gap: 18px; align-items: start; }
-  .card { background: #fff; border: 1px solid #d8dee4; border-radius: 10px;
-          padding: 16px 18px; box-shadow: 0 1px 2px rgba(31,35,40,.06);
-          transition: box-shadow .25s, border-color .25s; }
-  .card.stale { border-color: #cf222e; box-shadow: 0 0 0 2px #ffcecb inset; }
-  .card h2 { font-size: 13px; margin: 0 0 2px; letter-spacing: .07em;
-             text-transform: uppercase; color: #1f2328; }
-  .addr { font-size: 11px; color: #6e7781; margin-bottom: 10px; word-break: break-all; }
-  .badges { display: flex; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
-  .badge { font-size: 11px; padding: 2px 9px; border-radius: 999px;
-           border: 1px solid #d0d7de; background: #f6f8fa; color: #57606a; }
-  .badge.on { color: #116329; border-color: #a6e3b6; background: #dafbe1; }
-  .badge.warn { color: #7d4e00; border-color: #f0c36d; background: #fff8c5; }
-  .badge.off { color: #a40e26; border-color: #ff8182; background: #ffebe9; }
-  section { border-top: 1px solid #eaeef2; padding-top: 10px; margin-top: 4px; }
-  section:first-of-type { border-top: 0; padding-top: 0; }
-  h3 { font-size: 11px; margin: 0 0 6px; letter-spacing: .08em;
-       text-transform: uppercase; color: #6e7781; font-weight: 600; }
-  .kv { display: grid; grid-template-columns: max-content 1fr;
-        column-gap: 12px; row-gap: 2px; font-size: 12.5px; }
-  .kv .k { color: #6e7781; }
-  .kv .v { font-variant-numeric: tabular-nums; text-align: left; }
-  .kv .v.num { color: #0550ae; }
-  canvas { width: 100%; height: 108px; display: block; margin: 12px 0 6px;
-           background: #fbfcfd; border: 1px solid #eaeef2; border-radius: 6px; }
-  .legend { font-size: 11px; color: #6e7781; display: flex; gap: 14px; }
-  .legend i { font-style: normal; }
-  .wait { color: #6e7781; padding: 34px 0; }
-  .drop-hot { color: #cf222e; font-weight: 600; }
-</style>
-</head>
-<body>
-<header>
-  <h1>ORPHE CORE — live sensor stream</h1>
-  <span id="status">connecting…</span>
-</header>
-<div id="grid" class="grid"></div>
-<div id="wait" class="wait">Waiting for a unit — press its button to wake it.</div>
-<script>
-const HISTORY = 150;           // points kept per trace
-const STALE_MS = 1500;
-const cards = new Map();       // address -> {el, canvas, hist}
-
-const grid = document.getElementById('grid');
-const waitBox = document.getElementById('wait');
-const statusEl = document.getElementById('status');
-
-const FIELDS = [
-  ['acc [g]', 'acc'], ['|acc|', 'amag'], ['gyro [°/s]', 'gyro'],
-  ['quat w x y z', 'quat'], ['rate', 'rate'], ['samples', 'samples'],
-  ['lost packets', 'lost'], ['link drops', 'drops'],
-];
-const DEV_FIELDS = [
-  ['battery', 'battery'], ['LR · REC · auto-run', 'flags'],
-  ['LED', 'led'], ['log H/L', 'log'], ['acc range', 'arange'],
-  ['gyro range', 'grange'], ['MTU', 'mtu'], ['RSSI', 'rssi'],
-];
-
-function kv(rows) {
-  return `<div class="kv">` + rows.map(([k, f]) =>
-    `<span class="k">${k}</span><span class="v" data-f="${f}">—</span>`).join('') +
-    `</div>`;
-}
-
-function buildCard(u) {
-  const el = document.createElement('div');
-  el.className = 'card';
-  el.innerHTML = `
-    <h2>${u.label}</h2>
-    <div class="addr">${u.address}</div>
-    <div class="badges">
-      <span class="badge link">link</span>
-      <span class="badge flow">flow</span>
-      <span class="badge battery">battery</span>
-    </div>
-    <section><h3>sensors</h3>${kv(FIELDS)}</section>
-    <canvas width="760" height="216"></canvas>
-    <div class="legend"><i style="color:#0969da">acc x</i>
-      <i style="color:#1a7f37">acc y</i><i style="color:#bc4c00">acc z</i></div>
-    <section style="margin-top:12px"><h3>device information</h3>${kv(DEV_FIELDS)}</section>`;
-  grid.appendChild(el);
-  return { el, canvas: el.querySelector('canvas'), hist: { x: [], y: [], z: [] } };
-}
-
-function draw(card) {
-  const c = card.canvas, ctx = c.getContext('2d');
-  const w = c.width, h = c.height;
-  ctx.clearRect(0, 0, w, h);
-  const mid = h / 2;
-  ctx.strokeStyle = '#eaeef2';
-  ctx.beginPath(); ctx.moveTo(0, mid); ctx.lineTo(w, mid); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(0, h / 4); ctx.lineTo(w, h / 4); ctx.stroke();
-  ctx.beginPath(); ctx.moveTo(0, 3 * h / 4); ctx.lineTo(w, 3 * h / 4); ctx.stroke();
-
-  // scale to the visible range so small movements stay readable
-  let peak = 0.4;
-  for (const k of ['x', 'y', 'z']) {
-    for (const v of card.hist[k]) peak = Math.max(peak, Math.abs(v));
-  }
-  const scale = (h / 2 - 8) / peak;
-  const colors = { x: '#0969da', y: '#1a7f37', z: '#bc4c00' };
-  for (const k of ['x', 'y', 'z']) {
-    const data = card.hist[k];
-    if (data.length < 2) continue;
-    ctx.strokeStyle = colors[k];
-    ctx.lineWidth = 1.6;
-    ctx.beginPath();
-    data.forEach((v, i) => {
-      const px = (i / (HISTORY - 1)) * w;
-      const py = mid - v * scale;
-      i ? ctx.lineTo(px, py) : ctx.moveTo(px, py);
-    });
-    ctx.stroke();
-  }
-}
-
-const fmt = (v, d = 2) => (v >= 0 ? ' ' : '') + v.toFixed(d);
-
-function setField(el, name, text) {
-  const node = el.querySelector(`[data-f="${name}"]`);
-  if (node) node.textContent = text;
-}
-
-function render(snap) {
-  waitBox.style.display = snap.units.length ? 'none' : 'block';
-
-  for (const u of snap.units) {
-    let card = cards.get(u.address);
-    if (!card) { card = buildCard(u); cards.set(u.address, card); }
-    const el = card.el;
-
-    const stale = !u.connected || u.age_ms === null || u.age_ms > STALE_MS;
-    el.classList.toggle('stale', stale);
-
-    // sensors
-    const [ax, ay, az] = u.acc;
-    setField(el, 'acc', `${fmt(ax)}, ${fmt(ay)}, ${fmt(az)}`);
-    setField(el, 'amag', Math.hypot(ax, ay, az).toFixed(3) + ' g');
-    setField(el, 'gyro', u.gyro.map(v => fmt(v, 1)).join(', '));
-    setField(el, 'quat', u.quat.map(v => v.toFixed(3)).join(' '));
-    setField(el, 'rate', `${u.rate.toFixed(1)} Hz`);
-    setField(el, 'samples', u.samples);
-    setField(el, 'lost', u.lost);
-    const drops = el.querySelector('[data-f="drops"]');
-    drops.textContent = u.drops;
-    drops.classList.toggle('drop-hot', u.drops > 0);
-
-    // device information
-    setField(el, 'battery', `${u.battery_text} (raw ${u.battery})`);
-    setField(el, 'flags', `${u.lr} · ${u.rec} · ${u.auto_run}`);
-    setField(el, 'led', u.led);
-    setField(el, 'log', `${u.log_high} / ${u.log_low}`);
-    setField(el, 'arange', u.acc_range === null ? '?' : `±${u.acc_range} g`);
-    setField(el, 'grange', u.gyro_range === null ? '?' : `±${u.gyro_range} °/s`);
-    setField(el, 'mtu', u.mtu);
-    setField(el, 'rssi', u.rssi === null ? '—' : `${u.rssi} dBm`);
-
-    // badges
-    const link = el.querySelector('.link');
-    link.className = 'badge link ' + (u.connected ? 'on' : 'off');
-    link.textContent = u.connected ? 'link ok' : 'link down';
-    const flow = el.querySelector('.flow');
-    flow.className = 'badge flow ' + (stale ? 'off' : 'on');
-    flow.textContent = stale ? 'no data' : 'streaming';
-    const bat = el.querySelector('.battery');
-    const bclass = u.battery_text === 'HIGH' ? 'on'
-                 : u.battery_text === 'MID' ? 'warn' : 'off';
-    bat.className = 'badge battery ' + bclass;
-    bat.textContent = 'battery ' + u.battery_text;
-
-    if (!stale) {
-      card.hist.x.push(ax); card.hist.y.push(ay); card.hist.z.push(az);
-      for (const k of ['x', 'y', 'z']) {
-        if (card.hist[k].length > HISTORY) card.hist[k].shift();
-      }
-      draw(card);
-    }
-  }
-
-  const live = snap.units.filter(u => u.connected && u.age_ms !== null
-                                      && u.age_ms <= STALE_MS).length;
-  const drops = snap.units.reduce((a, u) => a + u.drops, 0);
-  statusEl.className = live ? 'live' : 'down';
-  statusEl.textContent = live
-    ? `${live}/${snap.units.length} streaming · ${drops} link drop(s) · up ${snap.uptime_s}s`
-    : `no live data · ${drops} link drop(s) — press a unit's button`;
-}
-
-const es = new EventSource('/events');
-es.onmessage = (e) => render(JSON.parse(e.data));
-es.onerror = () => {
-  statusEl.className = 'down';
-  statusEl.textContent = 'server connection lost — retrying…';
-};
-</script>
-</body>
-</html>
-"""
-
-
-# --------------------------------------------------------------------------- #
 # entry point
 # --------------------------------------------------------------------------- #
 async def run(args):
+    global NOMINAL_HZ, EXPECTED_UNITS
+    NOMINAL_HZ = args.hz
+    EXPECTED_UNITS = args.expected
+
+    if not PAGE_PATH.exists():
+        print(f"missing page: {PAGE_PATH}")
+        return 1
+
     httpd = start_server(args.port)
     url = f"http://127.0.0.1:{args.port}/"
-    print(f"Serving {url}")
+    print(f"Serving {url}  (page: {PAGE_PATH.name}, nominal {args.hz} Hz)")
     print(f"Expecting {args.expected} unit(s); Ctrl+C to stop.\n")
     if not args.no_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
@@ -760,6 +577,9 @@ def parse_args(argv=None):
                         help="scan window per retry in seconds (default: 20)")
     parser.add_argument("-p", "--port", type=int, default=DEFAULT_PORT,
                         help=f"HTTP port (default: {DEFAULT_PORT})")
+    parser.add_argument("--hz", type=float, default=DEFAULT_NOMINAL_HZ,
+                        help="static nominal sample rate shown in the UI "
+                             f"(default: {DEFAULT_NOMINAL_HZ})")
     parser.add_argument("--led", action="store_true",
                         help="light each unit's LED while streaming")
     parser.add_argument("--no-browser", action="store_true",
@@ -767,6 +587,8 @@ def parse_args(argv=None):
     args = parser.parse_args(argv)
     if args.expected < 1:
         parser.error("--expected must be >= 1")
+    if args.hz <= 0:
+        parser.error("--hz must be > 0")
     return args
 
 
