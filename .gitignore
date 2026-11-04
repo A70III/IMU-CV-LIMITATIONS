@@ -173,3 +173,5 @@ predict/
 *.mov
 *.mkv
 *.webm
+# local BLE device address cache
+orphe_devices.json
