@@ -751,6 +751,16 @@ async def run(args):
                               allow_fallback=args.camera_fallback)
         CAMERA.start()
 
+    # Give the camera the radio first. Measured: whichever side grabs it first
+    # wins for the whole session - camera first = 60 fps, BLE first = the camera
+    # stays at 30 fps no matter how often the format is re-asserted.
+    if CAMERA is not None:
+        deadline = time.monotonic() + 6.0
+        while time.monotonic() < deadline and not CAMERA.ok and CAMERA.error is None:
+            await asyncio.sleep(0.25)
+        state = "open" if CAMERA.ok else (CAMERA.error or "not available")
+        print(f"  camera {state} before the sensors connect")
+
     LOOP = asyncio.get_running_loop()
     hub = HUB = Hub(args)
     tasks = [

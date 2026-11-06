@@ -230,6 +230,20 @@
     <tr><td>ขอ 30 fps แต่ format เป็น 60</td><td class="num">60 fps (format เป็นตัวกำหนด ไม่ใช่ duration)</td></tr>
   </table>
 
+  <h3>สภาพจริง: 60 fps + เซนเซอร์ 2 เครื่อง พร้อมกันได้</h3>
+  <p>วัดล่าสุด (dashboard เดียวกัน): กล้อง iPhone <b>1920x1080 @ 59.8–60.6 fps</b>
+     ขณะ UNIT 1 = 204 Hz และ UNIT 2 = 196 Hz</p>
+  <p>ที่ก่อนหน้านี้ได้ 30 fps เพราะ (ก) ระบบกำลัง <b>สแกน BLE</b> หาเครื่องที่หลับอยู่
+     และ (ข) โปรเซสเคยค้างจาก session ที่ปิดไม่สนิท — ไม่ใช่ขีดจำกัดที่แท้จริง</p>
+
+  <h3>กับดัก: AVFoundation ค้างแล้วโปรเซสเดิมมองไม่เห็น iPhone อีก</h3>
+  <p>อาการ: macOS เห็น <code>L {II} S Camera</code> (โปรเซสใหม่ enumerate เจอ)
+     แต่ dashboard ยังขึ้น "requested camera 'iPhone' is not available (found: FaceTime HD Camera)"</p>
+  <p>สาเหตุ: device list ของ AVFoundation เป็นระดับโปรเซส — พอ session ค้าง
+     (เช่น <code>startRunning()</code> ไม่ยืนพื้น) โปรเซสนั้นจะไม่เห็นอุปกรณ์อีก</p>
+  <p>ทางแก้: กด <b>reconnect</b> (รีเซ็ตตัวนับ) — ถ้ายังไม่มาให้ <b>รีสตาร์ท dashboard</b>
+     ตอนนี้โค้ดจะยอมเลิกลองหลัง reopen 4 ครั้งใน 5 นาที แล้วบอกให้รีสตาร์ท แทนที่จะวนไม่จบ</p>
+
   <h3>กับดัก: การสแกน BLE ฆ่า 60 fps</h3>
   <table>
     <tr><th>สถานการณ์</th><th>fps ที่ได้</th></tr>

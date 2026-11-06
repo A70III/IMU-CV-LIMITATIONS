@@ -55,6 +55,13 @@ OPEN_TIMEOUT_SEC = 8.0       # no first frame after opening -> report an error
 TARGET_FPS = 60              # what we ask the device for
 PREVIEW_FPS = 30             # what we bother to JPEG-encode for the browser
 FORMAT_SETTLE_SEC = 0.5      # the device needs a moment after the format switch
+# AVFoundation keeps a per-process device list. Once a session wedges (a
+# startRunning() that never returns), that process no longer sees the phone at
+# all, while a fresh process does - so re-opening forever only burns CPU. Give up
+# after a few tries and say so instead.
+NUDGE_LIMIT = 3              # how often we try to pull the rate back up per open
+REOPEN_WINDOW_SEC = 300.0
+MAX_REOPENS = 4
 
 
 class _Sink(NSObject):
@@ -112,6 +119,10 @@ class CameraSource:
         self._last_frame_at = 0.0
         self._last_encode = 0.0
         self._force_reopen = False
+        self._reopen_times = []
+        self._dev = None
+        self._last_nudge = 0.0
+        self._nudges = 0
         self._thread = None
 
         # AVFoundation state (only touched by the worker thread)
@@ -133,6 +144,8 @@ class CameraSource:
 
     def restart(self):
         """Ask the worker to drop the session and open the device again."""
+        self._reopen_times.clear()   # an explicit request resets the give-up counter
+        self.error = None
         self._force_reopen = True
         with self._lock:
             self._wakeup.notify_all()
@@ -200,6 +213,17 @@ class CameraSource:
                     self.ok = False
                 self._close()
                 self.reopens += 1
+                self._reopen_times = [t for t in self._reopen_times
+                                      if now - t < REOPEN_WINDOW_SEC] + [now]
+                if len(self._reopen_times) > MAX_REOPENS:
+                    self.error = (f"camera keeps stalling ({self.reopens} reopens) - "
+                                  f"AVFoundation in this process is wedged, restart "
+                                  f"the dashboard")
+                    self.ok = False
+                    print(f"  camera: giving up - {self.error}")
+                    self._stop.wait(30.0)
+                    self._reopen_times.clear()
+                    continue
                 self._stop.wait(1.0)
                 continue
 
@@ -215,6 +239,8 @@ class CameraSource:
                     want, matched = self._pick_device()
                     if matched:
                         self._force_reopen = True
+                else:
+                    self._nudge(now)
             self._stop.wait(0.05)
         self._close()
 
@@ -299,17 +325,9 @@ class CameraSource:
         # THE important part: the format is applied *after* startRunning(). Done
         # before, the session overwrites it and the device settles at 30 fps
         # (measured 30.0 vs 60.5 fps - see the module docstring).
-        want = self._pick_format(dev)
-        if want is not None:
-            try:
-                dev.lockForConfiguration_(None)
-                dev.setActiveFormat_(want)
-                dev.setActiveVideoMinFrameDuration_(CMTimeMake(1, self.fps_target))
-                dev.setActiveVideoMaxFrameDuration_(CMTimeMake(1, self.fps_target))
-                dev.unlockForConfiguration()
-                time.sleep(FORMAT_SETTLE_SEC)   # it renegotiates for a moment
-            except Exception:
-                pass
+        self._dev = dev
+        self._nudges = 0
+        self._apply_format()
 
         self._session = session
         self.device_name = dev.localizedName()
@@ -326,6 +344,43 @@ class CameraSource:
         self.error = None
         print(f"  camera: {self.device_name} {self.width}x{self.height}")
         return True
+
+    def _apply_format(self):
+        """(Re-)assert the 60 fps format on the running device."""
+        dev = self._dev
+        if dev is None:
+            return
+        want = self._pick_format(dev)
+        if want is None:
+            return
+        try:
+            dev.lockForConfiguration_(None)
+            dev.setActiveFormat_(want)
+            dev.setActiveVideoMinFrameDuration_(CMTimeMake(1, self.fps_target))
+            dev.setActiveVideoMaxFrameDuration_(CMTimeMake(1, self.fps_target))
+            dev.unlockForConfiguration()
+            time.sleep(FORMAT_SETTLE_SEC)   # it renegotiates for a moment
+        except Exception:
+            pass
+
+    def _nudge(self, now):
+        """Push the device back to the target rate if it drifted down.
+
+        Connecting or scanning BLE next to the phone makes Continuity Camera drop
+        to 30 fps and stay there; re-asserting the format while the session keeps
+        running brings it back to 60 without a reconnect (which is what used to
+        wedge AVFoundation).
+        """
+        if self._session is None or self._dev is None:
+            return
+        if self.fps >= self.fps_target * 0.8 or now - self._last_nudge < 5.0:
+            return
+        if self._nudges >= NUDGE_LIMIT:
+            return  # the link itself is at 30 fps; re-asserting cannot help
+        self._last_nudge = now
+        self._nudges += 1
+        print(f"  camera: {self.fps:.0f} fps - re-asserting {self.fps_target} fps format")
+        self._apply_format()
 
     def _close(self):
         session, self._session = self._session, None
