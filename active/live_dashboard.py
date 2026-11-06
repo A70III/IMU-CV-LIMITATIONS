@@ -71,6 +71,7 @@ CAMERA_JPEG_QUALITY = 70
 # fixed rate (v3 = 4 samples per packet at ~50 packets/s = ~200 Hz).
 DEFAULT_NOMINAL_HZ = 200
 PAGE_PATH = ACTIVE_DIR / "dashboard.html"
+NOTES_PATH = ACTIVE_DIR / "notes.html"
 RETRY_SEC = 4.0            # how often the manager retries a missing unit
 # BLE scanning and the Continuity Camera share the radio: measured, an active
 # scan drags the iPhone from 60 fps down to ~32 fps. While the camera is live we
@@ -468,20 +469,28 @@ class Handler(BaseHTTPRequestHandler):
         if args and str(args[0]).startswith(("4", "5")):
             sys.stderr.write("http: " + fmt % args + "\n")
 
-    def do_GET(self):
-        path = self.path.split("?")[0]
-        if path in ("/", "/index.html"):
-            try:
-                body = PAGE_PATH.read_bytes()
-            except OSError as exc:
-                self.send_error(500, f"cannot read {PAGE_PATH.name}: {exc}")
-                return
+    def send_page(self, path):
+        try:
+            body = path.read_bytes()
+        except OSError as exc:
+            self.send_error(500, f"cannot read {path.name}: {exc}")
+            return
+        try:
             self.send_response(200)
             self.send_header("Content-Type", "text/html; charset=utf-8")
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass
+
+    def do_GET(self):
+        path = self.path.split("?")[0]
+        if path in ("/", "/index.html"):
+            self.send_page(PAGE_PATH)
+        elif path in ("/notes", "/notes.html"):
+            self.send_page(NOTES_PATH)
         elif path == "/config":
             body = json.dumps({
                 "nominal_hz": NOMINAL_HZ,
@@ -627,9 +636,10 @@ async def run(args):
     NOMINAL_HZ = args.hz
     EXPECTED_UNITS = args.expected
 
-    if not PAGE_PATH.exists():
-        print(f"missing page: {PAGE_PATH}")
-        return 1
+    for page in (PAGE_PATH, NOTES_PATH):
+        if not page.exists():
+            print(f"missing page: {page}")
+            return 1
 
     httpd = start_server(args.port)
     url = f"http://127.0.0.1:{args.port}/"

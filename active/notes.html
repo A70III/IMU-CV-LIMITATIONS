@@ -1,0 +1,355 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORPHE CORE — ข้อจำกัด &amp; วิธีใช้</title>
+<!--
+  Served by live_dashboard.py at /notes. Static documentation page: what this
+  system does, how to run it, and every limitation we measured on the hardware.
+  Edit and reload; no restart needed.
+-->
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; background: #f5f6f8; color: #1f2328;
+         font: 14px/1.65 ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  .topbar { position: sticky; top: 0; z-index: 10; display: flex; gap: 16px;
+            align-items: center; justify-content: space-between; flex-wrap: wrap;
+            padding: 12px 24px; background: rgba(255,255,255,.92);
+            border-bottom: 1px solid #d8dee4; backdrop-filter: blur(6px); }
+  h1 { font-size: 15px; margin: 0; font-weight: 700; letter-spacing: .03em; }
+  .topbar .sub { font-size: 11px; color: #6e7781; }
+  a.btn { font: inherit; font-size: 12px; text-decoration: none; padding: 4px 12px;
+          color: #1f2328; background: #f6f8fa; border: 1px solid #d0d7de;
+          border-radius: 6px; }
+  a.btn:hover { background: #eaeef2; }
+
+  .wrap { display: grid; grid-template-columns: 210px minmax(0, 1fr);
+          gap: 26px; padding: 22px 24px 60px; align-items: start; }
+  @media (max-width: 980px) { .wrap { grid-template-columns: minmax(0, 1fr); } nav { display: none; } }
+
+  nav { position: sticky; top: 66px; font-size: 12px; }
+  nav ol { margin: 0; padding-left: 18px; color: #57606a; }
+  nav li { margin: 3px 0; }
+  nav a { color: #0969da; text-decoration: none; }
+  nav a:hover { text-decoration: underline; }
+
+  section { background: #fff; border: 1px solid #d8dee4; border-radius: 10px;
+            padding: 18px 22px; margin-bottom: 18px;
+            box-shadow: 0 1px 2px rgba(31,35,40,.06); }
+  section > h2 { font-size: 14px; margin: 0 0 10px; letter-spacing: .04em; }
+  h3 { font-size: 12.5px; margin: 18px 0 6px; color: #1f2328;
+       letter-spacing: .04em; text-transform: uppercase; }
+  h3:first-of-type { margin-top: 8px; }
+  p, li { margin: 6px 0; }
+  ul, ol { padding-left: 22px; }
+  code { background: #f6f8fa; border: 1px solid #eaeef2; border-radius: 4px;
+         padding: 0 4px; font-size: 12.5px; }
+  pre { background: #f6f8fa; border: 1px solid #eaeef2; border-radius: 8px;
+        padding: 12px 14px; overflow-x: auto; font-size: 12.5px; line-height: 1.5; }
+  pre code { background: none; border: 0; padding: 0; }
+  table { width: 100%; border-collapse: collapse; margin: 10px 0; font-size: 12.5px; }
+  th, td { text-align: left; padding: 5px 8px; border-bottom: 1px solid #eaeef2;
+           vertical-align: top; }
+  th { color: #6e7781; font-weight: 600; font-size: 11.5px;
+       text-transform: uppercase; letter-spacing: .06em; }
+  td.num { font-variant-numeric: tabular-nums; white-space: nowrap; }
+  .tag { display: inline-block; font-size: 11px; padding: 1px 8px; border-radius: 999px;
+         border: 1px solid #d0d7de; background: #f6f8fa; color: #57606a; }
+  .ok { color: #116329; border-color: #a6e3b6; background: #dafbe1; }
+  .warn { color: #7d4e00; border-color: #f0c36d; background: #fff8c5; }
+  .bad { color: #a40e26; border-color: #ff8182; background: #ffebe9; }
+  .note { border-left: 3px solid #0969da; background: #f0f6ff; padding: 8px 12px;
+          border-radius: 0 6px 6px 0; margin: 10px 0; font-size: 12.5px; }
+  .danger { border-left-color: #cf222e; background: #ffebe9; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div>
+    <h1>ORPHE CORE × iPhone — ข้อจำกัด &amp; วิธีใช้</h1>
+    <div class="sub">IMU-CV-LIMITATIONS · บันทึกจากการวัดบนเครื่องจริง (macOS 15.8.2, 2026-11)</div>
+  </div>
+  <a class="btn" href="/">← กลับหน้า live</a>
+</div>
+
+<div class="wrap">
+<nav>
+  <ol>
+    <li><a href="#what">มันคืออะไร</a></li>
+    <li><a href="#quick">เริ่มใช้เร็ว</a></li>
+    <li><a href="#devices">อุปกรณ์ &amp; mapping</a></li>
+    <li><a href="#limits">ข้อจำกัดที่ยืนยันแล้ว</a></li>
+    <li><a href="#camera">เรื่องกล้อง 60 fps</a></li>
+    <li><a href="#endpoints">HTTP endpoints</a></li>
+    <li><a href="#record">ไฟล์ที่บันทึก</a></li>
+    <li><a href="#cli">CLI reference</a></li>
+    <li><a href="#todo">ยังไม่ได้ทดสอบ</a></li>
+  </ol>
+</nav>
+
+<div>
+
+<section id="what">
+  <h2>มันคืออะไร</h2>
+  <p>ชุดเครื่องมืออ่านค่า IMU จาก <b>ORPHE CORE 2 เครื่อง</b>ผ่าน BLE พร้อมภาพจาก
+     <b>กล้อง iPhone 13</b> (Continuity Camera) แสดงบนเว็บแบบ realtime และบันทึกเป็นไฟล์
+     ที่จัดกริดเวลาให้ตรงกับ fps ของกล้อง</p>
+  <table>
+    <tr><th>ส่วน</th><th>ทำอะไร</th><th>สถานะ</th></tr>
+    <tr><td><code>live_dashboard.py</code> + <code>dashboard.html</code></td>
+        <td>เว็บ realtime: ค่าเซนเซอร์ 2 เครื่อง + preview กล้อง</td>
+        <td><span class="tag ok">ใช้งานได้</span></td></tr>
+    <tr><td><code>camera.py</code></td><td>ต่อกล้องผ่าน AVFoundation เลือกเครื่องตามชื่อ</td>
+        <td><span class="tag ok">ได้ 1080p60</span></td></tr>
+    <tr><td><code>connect_two_devices.py</code></td><td>ค้นหา + ต่อ ORPHE 2 เครื่องพร้อมกัน</td>
+        <td><span class="tag ok">ใช้งานได้</span></td></tr>
+    <tr><td><code>record_session.py</code></td><td>บันทึกดิบ + resample เป็นกริด fps กล้อง</td>
+        <td><span class="tag ok">ทดสอบแล้ว</span></td></tr>
+    <tr><td><code>legacy/</code></td><td>โปรเจกต์ ORPHE-CORE-visdata เดิม (ใช้ <code>orphe_core.py</code> เป็น driver)</td>
+        <td><span class="tag">อ้างอิง</span></td></tr>
+  </table>
+</section>
+
+<section id="quick">
+  <h2>เริ่มใช้เร็ว</h2>
+<pre><code>cd IMU-CV-LIMITATIONS
+
+# 1) ปลุก ORPHE ทั้ง 2 เครื่อง (กดปุ่ม) ก่อนทุกครั้ง
+# 2) เปิดเว็บ (1080p60 + เซนเซอร์)
+.venv/bin/python active/live_dashboard.py
+
+# เปิดแบบประหยัด CPU (720p60)
+.venv/bin/python active/live_dashboard.py --camera-capture-width 1280 --camera-capture-height 720
+
+# บันทึก 20 วิ ที่ 60 fps พร้อม LED กระพริบเป็นจุด sync วิดีโอ
+.venv/bin/python active/record_session.py --fps 60 --seconds 20 --sync-flash
+
+# ต่อเครื่องอย่างเดียว (ดู device info / identify)
+.venv/bin/python active/connect_two_devices.py --identify</code></pre>
+  <div class="note">หน้าเว็บเปิดที่ <code>http://127.0.0.1:8765/</code> (เปิด browser ให้อัตโนมัติ)
+    — หน้าโน้ตนี้อยู่ที่ <code>/notes</code></div>
+</section>
+
+<section id="devices">
+  <h2>อุปกรณ์ &amp; mapping</h2>
+  <table>
+    <tr><th>เลขเครื่อง</th><th>address (macOS UUID)</th><th>LR</th><th>กล้อง</th></tr>
+    <tr><td><b>UNIT 1</b> / เครื่อง 1</td><td class="num">ED7B693F-…-6905EF68002A</td><td class="num">3</td>
+        <td rowspan="2"><code>L {II} S Camera</code> (model <code>iPhone14,5</code>)<br>
+        Continuity Camera → 1920x1080@60</td></tr>
+    <tr><td><b>UNIT 2</b> / เครื่อง 2</td><td class="num">4DCB8401-…-898312679635</td><td class="num">2</td></tr>
+  </table>
+  <p class="sub" style="font-size:12px;color:#6e7781">
+    address เป็น UUID ที่ macOS สร้างเอง <b>ไม่ใช่ MAC</b> — เปลี่ยนเมื่อไปเครื่องอื่น
+    ต้องรัน <code>--identify</code> ใหม่แล้วแก้ <code>DEVICE_REGISTRY</code> ใน
+    <code>active/connect_two_devices.py</code></p>
+</section>
+
+<section id="limits">
+  <h2>ข้อจำกัดที่ยืนยันแล้ว</h2>
+  <p>ตัวเลขทั้งหมดวัดบนเครื่องนี้ ไม่ได้คัดลอกจากเอกสาร</p>
+
+  <h3>เซนเซอร์</h3>
+  <table>
+    <tr><th>เรื่อง</th><th>ข้อจำกัด</th><th>ทางแก้ที่ใช้</th></tr>
+    <tr><td>อัตราการส่ง</td>
+        <td><b>สั่งไม่ได้</b> — บล็อก device information ที่เขียนได้มีแค่
+            <code>lr, led, auto_run, log_high/low, acc_range, gyro_range</code>
+            ไม่มีฟิลด์ sample rate; เครื่องส่ง v3 = 4 samples/packet × ~50 packet/s</td>
+        <td>resample ฝั่งเราให้เป็นกริด fps กล้อง (<code>record_session.py</code>)</td></tr>
+    <tr><td>อัตราจริง</td>
+        <td>ไม่ใช่ 200.0 Hz เป๊ะ — วัดได้ <b>199.9–201.1 Hz</b> (oscillator คลาดเคลื่อน)</td>
+        <td>ใช้คาบจาก least-squares fit ไม่ใช้ค่าคงที่</td></tr>
+    <tr><td><code>device_ms</code></td>
+        <td><b>ไม่ monotonic</b>: ใน packet เดียวเป็น <code>base+0/+14/+24/+29 ms</code>
+            แต่ packet ถัดไปเริ่มที่ <code>base+20</code> → ถอยหลัง ~9 ms (342/1372 แถว)</td>
+        <td>ใช้ <code>packet_ms + 5 ms × sample_in_packet</code> ที่สร้างเอง</td></tr>
+    <tr><td>battery</td>
+        <td>เป็น <b>ordinal</b> ไม่ใช่ %: <code>0=LOW, 1=MID, 2=HIGH</code></td>
+        <td>แสดงเป็นข้อความ ไม่ตีความเป็นเปอร์เซ็นต์</td></tr>
+    <tr><td>Service UUID</td>
+        <td>ค่าคงที่ใน <code>legacy/orphe_core.py</code> (<code>01a9d6b5-…</code>) <b>ไม่ตรง</b>
+            กับที่เครื่อง advertise (<code>a54faa30-…</code>) → กรองด้วย UUID ได้ 0 ตัว</td>
+        <td>กรองด้วยชื่อ <code>CR-</code> แทน (และ docstring เดิมของ <code>connect()</code> เขียนผิด)</td></tr>
+    <tr><td>UNIT 2</td>
+        <td><b>สตรีมได้ต่ำกว่า</b>: 20–115 Hz (ควรได้ ~200) และหลุดบ่อย
+            แม้ RSSI ใกล้กัน (-41 vs -42 dBm) → เป็นที่ตัวเครื่อง ไม่ใช่ระยะ/โค้ด</td>
+        <td>ยังแก้ไม่ได้ — ต้องชาร์จ/power cycle/ตรวจเครื่อง</td></tr>
+    <tr><td>การสแกน</td>
+        <td>สแกน 5 วิ พลาดได้บ่อย (<code>Target device not found</code>) แม้เครื่องเปิดอยู่</td>
+        <td>สะสม advertisement หลายวินาที + cache address ใน registry</td></tr>
+  </table>
+
+  <h3>BLE / bleak</h3>
+  <table>
+    <tr><th>อาการ</th><th>สาเหตุจริง</th><th>ทางแก้</th></tr>
+    <tr><td><code>connect timed out</code> ซ้ำ ๆ</td>
+        <td><code>BleakClient(address)</code> มี <code>timeout=None</code> →
+            สแกนหา device ไม่มีกำหนดเวลา และถ้าใช้ <code>asyncio.wait_for</code> ตัดกลางคัน
+            จะเหลือ <b>zombie link</b> (macOS ถือ link ค้าง → เครื่องไม่รับ connection ใหม่)</td>
+        <td>หา <code>BLEDevice</code> ด้วยสแกนที่จำกัดเวลา แล้วส่ง object ให้ <code>BleakClient</code>;
+            พาธที่ fail ต้อง <code>disconnect()</code> ทิ้ง</td></tr>
+    <tr><td><code>Service Discovery has not been performed yet</code></td>
+        <td>ไม่ใช่โค้ดผิด — ลิงก์หลุดหลัง <code>connect()</code> แล้ว bleak เคลียร์ service cache</td>
+        <td>retry อ่าน device information</td></tr>
+    <tr><td>เครื่องหลุดเป็นระยะ</td><td>อุปกรณ์หยุด advertise ขณะต่ออยู่ และหลับเองเมื่อว่าง</td>
+        <td>กดปุ่มปลุก; dashboard ต่อกลับอัตโนมัติทุก 4 วิ</td></tr>
+  </table>
+
+  <h3>macOS / สิทธิ์</h3>
+  <table>
+    <tr><th>เรื่อง</th><th>รายละเอียด</th></tr>
+    <tr><td>กล้อง (TCC)</td>
+        <td>ครั้งแรกจะได้ <code>OpenCV: not authorized to capture video</code> —
+            ต้องอนุญาต <b>Ghostty</b> ที่ System Settings › Privacy &amp; Security › Camera</td></tr>
+    <tr><td>Bluetooth</td>
+        <td>ถ้าปิดอยู่จะได้ <code>BleakBluetoothNotAvailableError</code> (ไม่ใช่บั๊กโค้ด)</td></tr>
+    <tr><td>ตัวเลือก nominal Hz บนหน้าเว็บ</td>
+        <td><b>เป็น display-only</b>: ใช้สเกลแกนกราฟ + คอลัมน์ <code>% of nominal</code>
+            ไม่ได้ส่งค่าลง BLE (สั่งอัตราเครื่องไม่ได้)</td></tr>
+  </table>
+</section>
+
+<section id="camera">
+  <h2>เรื่องกล้อง 60 fps (จุดที่เคยเข้าใจผิด)</h2>
+  <p>สรุป: <b>Full HD 60 fps ทำได้</b> — อยู่ที่ลำดับการเรียก API</p>
+  <table>
+    <tr><th>ลำดับการเรียก</th><th>ผลที่วัดได้</th></tr>
+    <tr><td><code>setActiveFormat</code> + frame durations <b>ก่อน</b> <code>startRunning()</code></td>
+        <td class="num">30.0 fps (33.33 ms)</td></tr>
+    <tr><td>เหมือนกัน แต่ทำ <b>หลัง</b> <code>startRunning()</code></td>
+        <td class="num"><b>60.0–60.5 fps (16.66 ms)</b> — ซ้ำ 3 รอบได้ 60 หมด</td></tr>
+    <tr><td>วัดทันทีหลังสลับ format (ไม่รอ)</td>
+        <td class="num">46 fps → ต้องรอ ~0.5 วิ ให้ renegotiate</td></tr>
+    <tr><td>720p60 / 1080p60</td><td class="num">60.5 / 60.0 fps ✅</td></tr>
+    <tr><td>480p60</td><td class="num">24.8 fps ❌</td></tr>
+    <tr><td>ขอ 30 fps แต่ format เป็น 60</td><td class="num">60 fps (format เป็นตัวกำหนด ไม่ใช่ duration)</td></tr>
+  </table>
+
+  <h3>กับดัก: การสแกน BLE ฆ่า 60 fps</h3>
+  <table>
+    <tr><th>สถานการณ์</th><th>fps ที่ได้</th></tr>
+    <tr><td>กล้องเดี่ยว ๆ</td><td class="num">59.8–60.5</td></tr>
+    <tr><td>กล้อง + BLE scan (อีกโปรเซส)</td><td class="num bad">32.3–33.2</td></tr>
+  </table>
+  <p>Continuity Camera ใช้วิทยุเดียวกับ BLE → dashboard จึงลดการสแกนอัตโนมัติเมื่อกล้องติด
+     (หน้าต่าง 5 วิ เว้น 15 วิ จากเดิม 20/4)</p>
+
+  <h3>CPU (1 core, preview 960 px encode 30 fps)</h3>
+  <table>
+    <tr><th>capture</th><th>fps</th><th>CPU</th></tr>
+    <tr><td>1920x1080</td><td class="num">60.3</td><td class="num">81–85%</td></tr>
+    <tr><td>1280x720</td><td class="num">60.4</td><td class="num">50%</td></tr>
+  </table>
+  <p>ข้อควรรู้: format ที่เลือกต้องจำกัด <b>ความสูง</b> ด้วย ไม่งั้น <code>1920x1440@60</code>
+     จะชนะการเลือก (พิกเซลมากกว่า 33% โดยไม่ได้อะไร)</p>
+</section>
+
+<section id="endpoints">
+  <h2>HTTP endpoints</h2>
+  <table>
+    <tr><th>path</th><th>คืนอะไร</th></tr>
+    <tr><td><code>/</code></td><td>หน้า dashboard (กล้อง + 2 เครื่อง)</td></tr>
+    <tr><td><code>/notes</code></td><td>หน้านี้</td></tr>
+    <tr><td><code>/events</code></td><td>SSE stream ของ snapshot เซนเซอร์</td></tr>
+    <tr><td><code>/snapshot</code></td><td>JSON ก้อนเดียว (debug ด้วย curl ได้)</td></tr>
+    <tr><td><code>/camera</code></td><td>JSON สถานะกล้อง: device, width/height, fps, frames, encoded, reopens</td></tr>
+    <tr><td><code>/stream.mjpg</code></td><td>MJPEG preview (ใช้กับ <code>&lt;img&gt;</code> ได้ตรง ๆ)</td></tr>
+    <tr><td><code>/frame.jpg</code></td><td>ภาพนิ่งล่าสุด</td></tr>
+    <tr><td><code>/config</code></td><td>JSON: <code>nominal_hz</code>, <code>expected_units</code></td></tr>
+  </table>
+</section>
+
+<section id="record">
+  <h2>ไฟล์ที่บันทึก (<code>record_session.py</code>)</h2>
+<pre><code>recordings/&lt;YYYYmmdd-HHMMSS&gt;/
+    meta.json            fps, wall_clock_start/end, units, LR, battery, ranges, interp
+    unit_1_raw.csv       ทุก sample: seq, serial, sample_in_packet, packet_ms, device_ms, host_ms, acc, gyro, quat
+    unit_2_raw.csv
+    unit_1_60fps.csv     1 แถว = 1 เฟรม: frame, t_rel_s, host_ms, dev_index, src_seq, ndist_ms, ...
+    unit_2_60fps.csv
+    resample_60fps.json  coverage %, max gap, fit basis/RMS, measured Hz</code></pre>
+  <table>
+    <tr><th>แนวคิด</th><th>รายละเอียด</th></tr>
+    <tr><td>เวลาอ้างอิง</td>
+        <td><code>t0</code> เดียวทั้ง session (ตั้งหลัง sync flash) → frame k = <code>k / fps</code> วินาที
+            หลังเริ่มบันทึก = เฟรม k ของวิดีโอ</td></tr>
+    <tr><td>แก้ jitter</td>
+        <td>fit <code>host_ms</code> กับแกน device (packet clock) ด้วย least squares
+            → ได้คาบจริง, รายงาน residual RMS</td></tr>
+    <tr><td>กริดเป็น union</td>
+        <td>เครื่องที่ตายกลางทางกลายเป็นเฟรมว่าง ไม่ทำให้วิดีโอสั้นลง; เครื่องที่ได้ &lt;10 sample ถูกคัดออก</td></tr>
+    <tr><td>interp</td>
+        <td><code>linear</code> (ค่าเริ่มต้น) หรือ <code>nearest</code>; รายงาน <code>ndist_ms</code> ต่อเฟรม</td></tr>
+    <tr><td>sync วิดีโอ</td>
+        <td><code>--sync-flash</code> กระพริบ LED 3 ครั้งก่อนเริ่ม → หาเฟรมในวิดีโอได้</td></tr>
+  </table>
+</section>
+
+<section id="cli">
+  <h2>CLI reference</h2>
+
+  <h3>live_dashboard.py</h3>
+  <table>
+    <tr><th>flag</th><th>ความหมาย</th></tr>
+    <tr><td><code>-n, --expected</code></td><td>จำนวนเครื่องที่คาด (default 2)</td></tr>
+    <tr><td><code>-p, --port</code></td><td>พอร์ต HTTP (default 8765)</td></tr>
+    <tr><td><code>--camera-name</code></td><td>ชื่อ/model ของกล้อง (default <code>iPhone</code>)</td></tr>
+    <tr><td><code>--camera-capture-width/height</code></td><td>เพดาน format ที่ขอ (default 1920x1080)</td></tr>
+    <tr><td><code>--camera-fps</code></td><td>fps ที่ขอจากกล้อง (default 60)</td></tr>
+    <tr><td><code>--camera-preview-fps</code></td><td>อัตรา encode JPEG ลงเว็บ (default 30)</td></tr>
+    <tr><td><code>--camera-width / --camera-quality</code></td><td>ขนาด preview / คุณภาพ JPEG</td></tr>
+    <tr><td><code>--no-camera</code></td><td>ไม่เปิดกล้อง</td></tr>
+    <tr><td><code>-t, --timeout</code></td><td>หน้าต่างสแกนต่อรอบ (default 20 วิ)</td></tr>
+    <tr><td><code>--hz</code></td><td>ค่า nominal เริ่มต้นที่แสดง (display-only)</td></tr>
+    <tr><td><code>--led</code></td><td>เปิด LED ค้างระหว่างสตรีม</td></tr>
+    <tr><td><code>--no-browser</code></td><td>ไม่เปิด browser อัตโนมัติ</td></tr>
+  </table>
+
+  <h3>record_session.py</h3>
+  <table>
+    <tr><th>flag</th><th>ความหมาย</th></tr>
+    <tr><td><code>--fps</code></td><td>fps ของกริดขาออก (default 60 = กล้อง iPhone 13)</td></tr>
+    <tr><td><code>--seconds</code></td><td>ความยาวที่บันทึก (default 10)</td></tr>
+    <tr><td><code>--units</code></td><td>จำนวนเครื่อง (default 2)</td></tr>
+    <tr><td><code>--out</code></td><td>โฟลเดอร์ขาออก (default <code>recordings/</code>)</td></tr>
+    <tr><td><code>--sync-flash</code></td><td>กระพริบ LED ก่อนเริ่ม (จุด sync วิดีโอ)</td></tr>
+    <tr><td><code>--interp</code></td><td><code>linear</code> | <code>nearest</code></td></tr>
+    <tr><td><code>--tolerance</code></td><td>ระยะห่างสูงสุดถึง sample จริง (หน่วยเฟรม, default 0.5)</td></tr>
+    <tr><td><code>--resample-only</code></td><td>สร้างกริดใหม่จาก raw เดิมของ session ที่มีอยู่</td></tr>
+  </table>
+
+  <h3>connect_two_devices.py</h3>
+  <table>
+    <tr><th>flag</th><th>ความหมาย</th></tr>
+    <tr><td><code>-n, --expected</code></td><td>จำนวนเครื่อง (default 2)</td></tr>
+    <tr><td><code>-t, --timeout</code></td><td>หน้าต่างสแกน (default 30)</td></tr>
+    <tr><td><code>--rescan</code></td><td>ข้าม cache เริ่มจากสแกน</td></tr>
+    <tr><td><code>--identify</code></td><td>กระพริบทีละเครื่องเพื่อ map กับของจริง</td></tr>
+  </table>
+</section>
+
+<section id="todo">
+  <h2>ยังไม่ได้ทดสอบ / งานค้าง</h2>
+  <ul>
+    <li><b>UNIT 2 ยังสตรีมไม่เต็มอัตรา</b> (20–115 Hz) — ต้องชาร์จ/power cycle/ตรวจฮาร์ดแวร์</li>
+    <li>ยังไม่ได้ยืนยันว่า <b>BLE connect+stream</b> (ไม่ใช่การสแกน) รบกวน 60 fps ของกล้องหรือไม่</li>
+    <li><code>role</code> ของแต่ละเครื่อง (ซ้าย/ขวา?) ยังไม่กำหนด — <code>LR</code> ต่างกัน (3 กับ 2) แต่ยังไม่รู้ความหมาย</li>
+    <li>ยังไม่มี sub-frame interpolation / hardware time-sync ระหว่าง 2 เครื่อง</li>
+    <li>การสั่ง iPhone ถ่ายวิดีโออัตโนมัติยังไม่ได้ทำ (ตอนนี้ใช้ <code>--sync-flash</code> + กดอัดเอง)</li>
+    <li>push ขึ้น GitHub ใช้ HTTPS + token ของ <code>gh</code> เพราะ SSH key ไม่อยู่ใน agent</li>
+  </ul>
+  <div class="note danger">ก่อนใช้งานทุกครั้ง: <b>กดปุ่มปลุก ORPHE ทั้ง 2 เครื่อง</b> —
+    อุปกรณ์จะหยุด advertise ขณะต่ออยู่ และหลับเองเมื่อไม่มีใครต่อ</div>
+  <div class="note">บันทึกฉบับละเอียด (พร้อมตัวเลขการวัดทุกครั้ง):
+    <code>docs/ORPHE_TWO_UNITS.md</code></div>
+</section>
+
+</div>
+</div>
+</body>
+</html>
