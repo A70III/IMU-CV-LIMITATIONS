@@ -79,7 +79,7 @@ class CameraSource:
 
     def __init__(self, name_hint="iPhone", max_width=960, quality=70,
                  capture_width=1920, capture_height=1080, fps=TARGET_FPS,
-                 preview_fps=PREVIEW_FPS):
+                 preview_fps=PREVIEW_FPS, allow_fallback=False):
         self.name_hint = name_hint
         self.max_width = max_width
         self.quality = quality
@@ -87,6 +87,11 @@ class CameraSource:
         self.capture_height = capture_height
         self.fps_target = fps
         self.preview_fps = preview_fps
+        # Silently switching to the built-in camera when the phone is asleep is
+        # worse than showing nothing: you think you are recording the iPhone.
+        self.allow_fallback = allow_fallback
+        self.matched = False
+        self.available = []
 
         self.ok = False
         self.error = None
@@ -106,6 +111,7 @@ class CameraSource:
         self._stop = threading.Event()
         self._last_frame_at = 0.0
         self._last_encode = 0.0
+        self._force_reopen = False
         self._thread = None
 
         # AVFoundation state (only touched by the worker thread)
@@ -125,6 +131,12 @@ class CameraSource:
         if self._thread is not None:
             self._thread.join(timeout=4.0)
 
+    def restart(self):
+        """Ask the worker to drop the session and open the device again."""
+        self._force_reopen = True
+        with self._lock:
+            self._wakeup.notify_all()
+
     def status(self):
         with self._lock:
             seq = self._seq
@@ -135,6 +147,9 @@ class CameraSource:
             "ok": self.ok,
             "error": self.error,
             "device": self.device_name,
+            "requested": self.name_hint,
+            "matched": self.matched,
+            "available": self.available,
             "width": self.width,
             "height": self.height,
             "out_width": out_w,
@@ -164,6 +179,12 @@ class CameraSource:
         window_start = time.monotonic()
         window_frames = 0
         while not self._stop.is_set():
+            if self._force_reopen:
+                self._force_reopen = False
+                print("  camera: restart requested")
+                self._close()
+                self._stop.wait(0.5)
+                continue
             if self._session is None:
                 if not self._open():
                     self._stop.wait(2.0)
@@ -189,20 +210,29 @@ class CameraSource:
                     frames_now = self.frames
                 self.fps = (frames_now - window_frames) / (now - window_start)
                 window_start, window_frames = now, frames_now
+                # running on a fallback camera? keep looking for the real one
+                if not self.matched:
+                    want, matched = self._pick_device()
+                    if matched:
+                        self._force_reopen = True
             self._stop.wait(0.05)
         self._close()
 
     # -- session plumbing -------------------------------------------------- #
     def _pick_device(self):
+        """Return (device, matched_hint). matched is False for a fallback pick."""
         devices = AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeVideo)
+        self.available = [d.localizedName() for d in devices]
         hint = (self.name_hint or "").lower()
         if hint:
             for dev in devices:
                 name = (dev.localizedName() or "").lower()
                 model = (dev.modelID() or "").lower()
                 if hint in name or hint in model:
-                    return dev
-        return devices[0] if devices else None
+                    return dev, True
+        if self.allow_fallback:
+            return (devices[0] if devices else None), False
+        return None, False
 
     def _pick_format(self, dev):
         """Largest format within capture_width x capture_height at fps_target.
@@ -225,11 +255,15 @@ class CameraSource:
         return best
 
     def _open(self):
-        dev = self._pick_device()
+        dev, matched = self._pick_device()
         if dev is None:
-            self.error = "no camera device found"
+            names = ", ".join(self.available) or "none"
+            self.error = (f"requested camera {self.name_hint!r} is not available "
+                          f"(found: {names}) - unlock/keep the phone awake; retrying "
+                          f"every 2 s")
             self.ok = False
             return False
+        self.matched = matched
 
         session = AVF.AVCaptureSession.alloc().init()
         session.beginConfiguration()

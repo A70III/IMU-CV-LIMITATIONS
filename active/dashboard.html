@@ -37,12 +37,16 @@
                       padding: 4px 12px; color: #1f2328; background: #f6f8fa;
                       border: 1px solid #d0d7de; border-radius: 6px; cursor: pointer; }
   a.btn:hover, button.btn:hover { background: #eaeef2; }
+  .btn.small { font-size: 11px; padding: 2px 9px; }
+  .btn[disabled] { opacity: .55; cursor: progress; }
 
   /* ---- layout ---- */
-  main { padding: 18px 24px 0; display: grid; gap: 18px;
-         grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
-         align-items: start; }
-  @media (max-width: 1100px) { main { grid-template-columns: minmax(0, 1fr); } }
+  main { padding: 18px 24px 0; display: grid; gap: 18px; align-items: start;
+         grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  @media (max-width: 1500px) { main { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+                               .cam-card { grid-column: 1 / -1; } }
+  @media (max-width: 900px)  { main { grid-template-columns: minmax(0, 1fr); }
+                               .cam-card { grid-column: auto; } }
 
   .card { background: #fff; border: 1px solid #d8dee4; border-radius: 10px;
           box-shadow: 0 1px 2px rgba(31,35,40,.06); overflow: hidden; }
@@ -108,15 +112,19 @@
   <div class="controls">
     <label>nominal <input id="hz" type="number" min="1" max="2000" step="1" value="60"> Hz</label>
     <button class="btn" id="cam-usefps" type="button">= camera fps</button>
+    <button class="btn" id="reconnect-all" type="button">reconnect all</button>
     <a class="btn" href="/notes">ข้อจำกัด &amp; วิธีใช้ →</a>
   </div>
 </div>
 
-<main>
-  <!-- camera -->
-  <section class="card">
+<main id="row">
+  <!-- camera (unit cards are inserted before this one) -->
+  <section class="card cam-card" id="cam-card">
     <header>
       <h2>CAMERA <small id="cam-title">starting…</small></h2>
+      <div class="badges">
+        <button class="btn small" data-reconnect="camera" type="button">reconnect</button>
+      </div>
     </header>
     <div class="camframe">
       <img id="cam" src="/stream.mjpg" alt="camera preview">
@@ -137,19 +145,14 @@
     </div>
   </section>
 
-  <!-- units -->
-  <div class="units">
-    <div id="grid" class="units"></div>
-    <div id="wait" class="wait">ยังไม่มีเครื่องเซนเซอร์ — กดปุ่มที่ตัวเครื่องเพื่อปลุก</div>
-  </div>
 </main>
+<div id="wait" class="wait">ยังไม่มีเครื่องเซนเซอร์ — กดปุ่มที่ตัวเครื่องเพื่อปลุก</div>
 
 <script>
 const HISTORY = 150;
 const STALE_MS = 1500;
 const cards = new Map();
 
-const gridEl = document.getElementById('grid');
 const waitBox = document.getElementById('wait');
 const statusEl = document.getElementById('status');
 const hzInput = document.getElementById('hz');
@@ -212,6 +215,8 @@ function buildCard(u) {
         <span class="badge link">link</span>
         <span class="badge flow">flow</span>
         <span class="badge battery">battery</span>
+        <button class="btn small" data-reconnect="${u.label}" type="button"
+                title="disconnect and connect this unit again">reconnect</button>
       </div>
     </header>
     <div class="body">
@@ -227,7 +232,7 @@ function buildCard(u) {
       <h3>device information</h3>
       <div class="cols">${kv(DEVICE_FIELDS)}</div>
     </div>`;
-  gridEl.appendChild(el);
+  document.getElementById('row').insertBefore(el, document.getElementById('cam-card'));
   return { el, canvas: el.querySelector('canvas'), hist: { x: [], y: [], z: [] } };
 }
 
@@ -420,6 +425,27 @@ document.getElementById('cam-usefps').addEventListener('click', () => {
 
 pollCamera();
 setInterval(pollCamera, 1000);
+
+// ---- reconnect -----------------------------------------------------------
+function reconnect(target, btn) {
+  if (btn) { btn.disabled = true; btn.textContent = '…'; }
+  fetch('/reconnect?target=' + encodeURIComponent(target))
+    .catch(() => {})
+    .finally(() => {
+      if (btn) setTimeout(() => { btn.disabled = false; btn.textContent = 'reconnect'; }, 1200);
+    });
+}
+
+document.getElementById('row').addEventListener('click', (e) => {
+  const btn = e.target.closest('[data-reconnect]');
+  if (btn) reconnect(btn.dataset.reconnect, btn);
+});
+
+document.getElementById('reconnect-all').addEventListener('click', (e) => {
+  const btn = e.currentTarget;
+  reconnect('all', btn);
+  setTimeout(() => { btn.disabled = false; btn.textContent = 'reconnect all'; }, 2500);
+});
 
 // ---- sensor stream ------------------------------------------------------
 const es = new EventSource('/events');

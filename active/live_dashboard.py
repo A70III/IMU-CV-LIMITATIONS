@@ -336,6 +336,42 @@ class Hub:
                     pass
         return got
 
+    async def connect_address(self, addr):
+        """Attach one specific unit, regardless of how many are already up."""
+        meta = self.candidates.get(addr, {})
+        orphe, err = await connect_one(addr, meta.get("device"))
+        if orphe is None:
+            print(f"  x {unit_label(addr)}: {err}")
+            return False, err
+        try:
+            await self.attach(addr, orphe)
+        except Exception as exc:
+            try:
+                await orphe.disconnect()
+            except Exception:
+                pass
+            return False, f"{type(exc).__name__}: {exc}"
+        self.orphes[addr] = orphe
+        return True, None
+
+    async def reconnect(self, addr):
+        """Drop a unit (if attached) and connect it again from scratch."""
+        label = unit_label(addr)
+        print(f"  reconnect requested for {label}")
+        orphe = self.orphes.pop(addr, None)
+        if orphe is not None:
+            try:
+                await orphe.stop_sensor_values_notification()
+            except Exception:
+                pass
+            try:
+                await orphe.disconnect()
+            except Exception:
+                pass
+        STORE.set_connected(addr, False)
+        ok, err = await self.connect_address(addr)
+        return {"target": label, "ok": ok, "error": err}
+
     def _camera_streaming(self):
         # Deliberately not keyed on the measured fps: scanning is what pushes the
         # camera down to ~30, so "only throttle once we see 40+" never triggers -
@@ -508,6 +544,8 @@ class Handler(BaseHTTPRequestHandler):
             self.stream_camera()
         elif path == "/frame.jpg":
             self.send_frame()
+        elif path == "/reconnect":
+            self.handle_reconnect()
         elif path == "/camera":
             self.send_json(CAMERA.status() if CAMERA else {"ok": False,
                                                            "error": "camera disabled"})
@@ -521,6 +559,53 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         else:
             self.send_error(404)
+
+    def handle_reconnect(self):
+        """target = unit_1 | unit_2 | camera | all (also accepts an address)."""
+        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        target = ""
+        for part in query.split("&"):
+            if part.startswith("target="):
+                target = part.split("=", 1)[1]
+
+        if target == "camera":
+            if CAMERA is None:
+                self.send_json({"target": "camera", "ok": False,
+                                "error": "camera disabled"})
+                return
+            CAMERA.restart()
+            self.send_json({"target": "camera", "ok": True, "error": None})
+            return
+
+        if HUB is None or LOOP is None:
+            self.send_json({"target": target, "ok": False,
+                            "error": "server not ready"})
+            return
+
+        # resolve the label to an address (unit_1 / unit_2 / raw address / all)
+        wanted = []
+        if target in ("", "all"):
+            wanted = [a for a in HUB.candidates]
+        else:
+            for addr in HUB.candidates:
+                if target in (addr, unit_label(addr)):
+                    wanted.append(addr)
+        if not wanted:
+            self.send_json({"target": target, "ok": False,
+                            "error": f"unknown target {target!r}"})
+            return
+
+        results = []
+        for addr in wanted:
+            future = asyncio.run_coroutine_threadsafe(HUB.reconnect(addr), LOOP)
+            try:
+                results.append(future.result(timeout=40))
+            except Exception as exc:
+                results.append({"target": unit_label(addr), "ok": False,
+                                "error": f"{type(exc).__name__}: {exc}"})
+        if target == "camera" or (target in ("", "all") and CAMERA is not None):
+            CAMERA.restart()
+        self.send_json({"ok": all(r["ok"] for r in results), "results": results})
 
     def send_json(self, payload):
         body = json.dumps(payload).encode()
@@ -616,6 +701,10 @@ class Handler(BaseHTTPRequestHandler):
 
 SERVER_STOPPING = threading.Event()
 
+# Set in run(); the HTTP threads hand work back to the asyncio loop through it.
+LOOP = None
+HUB = None
+
 # Filled in by run() before the server starts; read by Handler for /config.
 NOMINAL_HZ = DEFAULT_NOMINAL_HZ
 EXPECTED_UNITS = DEFAULT_UNITS
@@ -632,7 +721,7 @@ def start_server(port):
 # entry point
 # --------------------------------------------------------------------------- #
 async def run(args):
-    global NOMINAL_HZ, EXPECTED_UNITS
+    global NOMINAL_HZ, EXPECTED_UNITS, LOOP, HUB
     NOMINAL_HZ = args.hz
     EXPECTED_UNITS = args.expected
 
@@ -658,10 +747,12 @@ async def run(args):
                               capture_width=args.camera_capture_width,
                               capture_height=args.camera_capture_height,
                               fps=args.camera_fps,
-                              preview_fps=args.camera_preview_fps)
+                              preview_fps=args.camera_preview_fps,
+                              allow_fallback=args.camera_fallback)
         CAMERA.start()
 
-    hub = Hub(args)
+    LOOP = asyncio.get_running_loop()
+    hub = HUB = Hub(args)
     tasks = [
         asyncio.create_task(hub.run()),
         asyncio.create_task(sample_rate_task(hub)),
@@ -726,6 +817,10 @@ def parse_args(argv=None):
                              f"(default: {CAMERA_MAX_WIDTH}); lower = less CPU")
     parser.add_argument("--camera-quality", type=int, default=CAMERA_JPEG_QUALITY,
                         help=f"JPEG quality of the preview (default: {CAMERA_JPEG_QUALITY})")
+    parser.add_argument("--camera-fallback", action="store_true",
+                        help="allow another camera when the requested one is "
+                             "missing (default: refuse - better to show nothing "
+                             "than the wrong camera)")
     parser.add_argument("--no-camera", action="store_true",
                         help="run without the camera preview")
     parser.add_argument("--led", action="store_true",
