@@ -61,7 +61,11 @@
 
   /* ---- camera ---- */
   .camframe { position: relative; background: #0b0d10; line-height: 0; }
-  .camframe img { width: 100%; max-height: 68vh; object-fit: contain; display: block; }
+  .camframe img { width: 100%; max-height: 68vh; object-fit: contain; display: block;
+                  min-height: 180px; background: #0b0d10; }
+  .camhint { position: absolute; inset: 0; display: flex; align-items: center;
+             justify-content: center; color: #8b949e; font-size: 12px;
+             background: #0b0d10; }
   .overlay { position: absolute; left: 10px; top: 10px; display: flex; gap: 8px;
              font-size: 11px; }
   .overlay span { background: rgba(255,255,255,.9); color: #1f2328;
@@ -127,7 +131,8 @@
       </div>
     </header>
     <div class="camframe">
-      <img id="cam" src="/stream.mjpg" alt="camera preview">
+      <img id="cam" alt="camera preview">
+      <div class="camhint" id="cam-hint">รอกล้อง…</div>
       <div class="overlay">
         <span id="cam-fps">— fps</span>
         <span id="cam-res">—</span>
@@ -354,27 +359,46 @@ function render(snap) {
     : `no live sensor data · ${drops} drop(s) — กดปุ่มที่ตัวเครื่อง`;
 }
 
-// ---- camera -------------------------------------------------------------
+// ---- camera preview ------------------------------------------------------
+// Single JPEGs polled from /frame.jpg instead of an MJPEG <img src="/stream.mjpg">.
+// MJPEG is cheaper on the wire, but it silently fails in some browser/setting
+// combinations (nothing painted, no error event). A fresh JPEG every ~40 ms is
+// boring and always works; /stream.mjpg is still there for curl or VLC.
 const camImg = document.getElementById('cam');
+const camHint = document.getElementById('cam-hint');
 const camErr = document.getElementById('cam-err');
+const PREVIEW_INTERVAL_MS = 40;
 let camFps = 0;
-let camRetryTimer = null;
+let camTimer = null;
+let camPolling = false;
 let camLastFrames = -1;
 let camDeadPolls = 0;
+let camSeq = 0;
 
-function startCameraStream() {
-  camImg.style.display = '';
-  camErr.style.display = 'none';
-  camImg.src = '/stream.mjpg?t=' + Date.now();   // a dead MJPEG needs a new URL
+function pumpFrame() {
+  if (camPolling) return;
+  camPolling = true;
+  const img = new Image();
+  img.onload = () => {
+    camImg.src = img.src;          // paint only complete frames, no flicker
+    camImg.style.display = '';
+    camHint.style.display = 'none';
+    camErr.style.display = 'none';
+    camPolling = false;
+  };
+  img.onerror = () => {
+    camPolling = false;
+    camHint.style.display = 'flex';
+    camHint.textContent = 'รอภาพจากกล้อง…';
+  };
+  img.src = '/frame.jpg?t=' + Date.now() + '-' + (camSeq++);
 }
 
-camImg.addEventListener('error', () => {
-  camImg.style.display = 'none';
-  camErr.style.display = 'block';
-  camErr.textContent = 'camera stream interrupted — retrying…';
-  clearTimeout(camRetryTimer);
-  camRetryTimer = setTimeout(startCameraStream, 2000);
-});
+function startCameraStream() {
+  clearInterval(camTimer);
+  camTimer = setInterval(pumpFrame, PREVIEW_INTERVAL_MS);
+  pumpFrame();
+}
 
 function pollCamera() {
   fetch('/camera')
@@ -382,12 +406,13 @@ function pollCamera() {
     .then((c) => {
       if (!c.ok) {
         camImg.style.display = 'none';
+        camHint.style.display = 'flex';
+        camHint.textContent = 'กล้องยังไม่พร้อม';
         camErr.style.display = 'block';
         camErr.textContent = c.error || 'camera not available';
         document.getElementById('cam-title').textContent = 'not available';
         return;
       }
-      if (camImg.style.display === 'none') startCameraStream();
       camFps = c.fps;
 
       if (c.frames === camLastFrames) {
@@ -418,6 +443,10 @@ function pollCamera() {
     })
     .catch(() => {});
 }
+
+startCameraStream();
+pollCamera();
+setInterval(pollCamera, 1000);
 
 document.getElementById('cam-usefps').addEventListener('click', () => {
   if (camFps > 0) { hzInput.value = Math.round(camFps); applyHz(); pollCamera(); }
