@@ -101,7 +101,7 @@
   <div class="card cam">
     <h2>CAMERA<small id="cam-title">starting…</small></h2>
     <div class="frame">
-      <img id="cam" alt="camera preview">
+      <img id="cam" src="/stream.mjpg" alt="camera preview">
       <div class="overlay">
         <span id="cam-fps">— fps</span>
         <span id="cam-res">—</span>
@@ -330,12 +330,25 @@ const camImg = document.getElementById('cam');
 const camErr = document.getElementById('cam-err');
 let camFps = 0;
 
-camImg.src = '/stream.mjpg';
-camImg.onerror = () => {
+let camRetryTimer = null;
+let camLastFrames = -1;
+let camDeadPolls = 0;
+
+function startCameraStream() {
+  camImg.style.display = '';
+  camErr.style.display = 'none';
+  // cache-buster: an <img> with a dead MJPEG stream must be pointed at a new URL
+  camImg.src = '/stream.mjpg?t=' + Date.now();
+}
+
+// MJPEG never "finishes" loading, so an error means the stream died: retry.
+camImg.addEventListener('error', () => {
   camImg.style.display = 'none';
   camErr.style.display = 'block';
-  camErr.textContent = 'camera preview unavailable — see /camera';
-};
+  camErr.textContent = 'camera stream interrupted — retrying…';
+  clearTimeout(camRetryTimer);
+  camRetryTimer = setTimeout(startCameraStream, 2000);
+});
 
 function pollCamera() {
   fetch('/camera')
@@ -348,11 +361,22 @@ function pollCamera() {
         document.getElementById('cam-title').textContent = 'not available';
         return;
       }
-      camImg.style.display = '';
-      camErr.style.display = 'none';
+      if (camImg.style.display === 'none') startCameraStream();
       camFps = c.fps;
+      if (c.frames === camLastFrames) {
+        camDeadPolls += 1;
+        if (camDeadPolls >= 3) {          // ~3 s without a new frame
+          camDeadPolls = 0;
+          startCameraStream();
+        }
+      } else {
+        camDeadPolls = 0;
+      }
+      camLastFrames = c.frames;
+      const reopens = c.reopens ? ` · reopened ${c.reopens}x` : '';
       document.getElementById('cam-title').textContent =
-        `index ${c.index} · ${c.width}x${c.height} native · ${c.out_width}px preview`;
+        `${c.device || 'camera'} · ${c.width}x${c.height} capture · `
+        + `${c.out_width}px preview${reopens}`;
       document.getElementById('cam-fps').textContent = `${c.fps.toFixed(1)} fps`;
       document.getElementById('cam-res').textContent = `${c.width}x${c.height}`;
       document.getElementById('cam-measured').textContent = c.fps.toFixed(1);

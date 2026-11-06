@@ -63,7 +63,7 @@ from orphe_core import Orphe  # noqa: E402
 
 DEFAULT_PORT = 8765
 DEFAULT_UNITS = 2
-DEFAULT_CAMERA = 0          # index of the camera to preview (iPhone shows up here)
+DEFAULT_CAMERA_NAME = "iPhone"   # matched against the device name and model id
 CAMERA_MAX_WIDTH = 960      # downscale before JPEG: the source is 1920 wide
 CAMERA_JPEG_QUALITY = 70
 # Static nominal sample rate used to scale the chart's time axis in the UI. It is
@@ -436,117 +436,10 @@ async def device_info_task(hub):
 # --------------------------------------------------------------------------- #
 # camera
 # --------------------------------------------------------------------------- #
-class CameraSource:
-    """Grabs frames from a local camera and keeps the newest JPEG.
-
-    The iPhone shows up here as a Continuity Camera (AVFoundation index 0 in our
-    test), so no phone-side work is needed for a preview. Encoding happens once
-    in this thread and every browser client shares the result, so N viewers cost
-    the same as one.
-
-    Measured behaviour worth remembering: the Continuity Camera advertises
-    1080p60 and even reports that it is running at 1/60 s per frame, but the
-    frames it actually delivers arrive every 33 ms (30 fps). `fps` here is
-    measured from real frames, not read from the device.
-    """
-
-    def __init__(self, index, max_width=CAMERA_MAX_WIDTH, quality=CAMERA_JPEG_QUALITY):
-        self.index = index
-        self.max_width = max_width
-        self.quality = quality
-        self.ok = False
-        self.error = None
-        self.width = 0
-        self.height = 0
-        self.fps = 0.0
-        self.frames = 0
-        self._seq = 0
-        self._latest = None
-        self._lock = threading.Lock()
-        self._wakeup = threading.Condition(self._lock)
-        self._stop = threading.Event()
-        self._thread = None
-
-    def start(self):
-        self._thread = threading.Thread(target=self._run, name="camera", daemon=True)
-        self._thread.start()
-
-    def _run(self):
-        try:
-            import cv2
-        except Exception as exc:
-            self.error = f"opencv not available: {exc}"
-            return
-        cap = cv2.VideoCapture(self.index, cv2.CAP_AVFOUNDATION)
-        if not cap.isOpened():
-            self.error = (f"cannot open camera index {self.index} "
-                          f"(permission, or the device is busy)")
-            return
-        self.width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
-        self.height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
-        self.ok = True
-        print(f"  camera {self.index}: {self.width}x{self.height}")
-
-        window_start = time.monotonic()
-        window_count = 0
-        while not self._stop.is_set():
-            got, frame = cap.read()
-            if not got:
-                time.sleep(0.02)
-                continue
-            if self.width > self.max_width:
-                scale = self.max_width / float(self.width)
-                frame = cv2.resize(frame, (self.max_width, int(self.height * scale)))
-            ok, buf = cv2.imencode(".jpg", frame,
-                                   [int(cv2.IMWRITE_JPEG_QUALITY), self.quality])
-            if not ok:
-                continue
-            blob = buf.tobytes()
-            self.frames += 1
-            window_count += 1
-            now = time.monotonic()
-            if now - window_start >= 1.0:
-                self.fps = window_count / (now - window_start)
-                window_start, window_count = now, 0
-            with self._lock:
-                self._latest = blob
-                self._seq += 1
-                self._wakeup.notify_all()
-        cap.release()
-
-    def status(self):
-        with self._lock:
-            seq = self._seq
-        return {
-            "index": self.index,
-            "ok": self.ok,
-            "error": self.error,
-            "width": self.width,
-            "height": self.height,
-            "out_width": self.max_width if self.width > self.max_width else self.width,
-            "fps": round(self.fps, 1),
-            "frames": self.frames,
-            "seq": seq,
-        }
-
-    def wait_frame(self, last_seq, timeout=1.0):
-        """Block until a frame newer than `last_seq` exists. Returns (seq, blob)."""
-        deadline = time.monotonic() + timeout
-        with self._lock:
-            while self._seq == last_seq and not self._stop.is_set():
-                remaining = deadline - time.monotonic()
-                if remaining <= 0:
-                    return last_seq, None
-                self._wakeup.wait(remaining)
-            return self._seq, self._latest
-
-    def stop(self):
-        self._stop.set()
-        with self._lock:
-            self._wakeup.notify_all()
-        if self._thread is not None:
-            self._thread.join(timeout=3.0)
-
+# The preview backend lives in camera.py: it picks the device by name (the iPhone
+# shows up as a Continuity Camera), selects a cheap format and reopens itself if
+# frames stop arriving. OpenCV alone could not choose a device or a format.
+from camera import CameraSource  # noqa: E402
 
 CAMERA = None
 
@@ -608,12 +501,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def send_json(self, payload):
         body = json.dumps(payload).encode()
-        self.send_response(200)
-        self.send_header("Content-Type", "application/json")
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(body)
+        except (BrokenPipeError, ConnectionResetError):
+            pass  # the browser closed the tab mid-request; not our problem
 
     def send_frame(self):
         if CAMERA is None:
@@ -732,8 +628,10 @@ async def run(args):
     if args.no_camera:
         print("Camera preview disabled (--no-camera).")
     else:
-        CAMERA = CameraSource(args.camera, max_width=args.camera_width,
-                              quality=args.camera_quality)
+        CAMERA = CameraSource(name_hint=args.camera_name,
+                              max_width=args.camera_width,
+                              quality=args.camera_quality,
+                              capture_width=args.camera_capture_width)
         CAMERA.start()
 
     hub = Hub(args)
@@ -782,9 +680,13 @@ def parse_args(argv=None):
     parser.add_argument("--hz", type=float, default=DEFAULT_NOMINAL_HZ,
                         help="static nominal sample rate shown in the UI "
                              f"(default: {DEFAULT_NOMINAL_HZ})")
-    parser.add_argument("--camera", type=int, default=DEFAULT_CAMERA,
-                        help=f"camera index to preview, e.g. the iPhone's "
-                             f"Continuity Camera (default: {DEFAULT_CAMERA})")
+    parser.add_argument("--camera-name", default=DEFAULT_CAMERA_NAME,
+                        help="name or model id of the camera to preview; "
+                             f"(default: {DEFAULT_CAMERA_NAME!r}, falls back to "
+                             f"the first available camera)")
+    parser.add_argument("--camera-capture-width", type=int, default=1280,
+                        help="capture format width; 1280 is much cheaper than "
+                             "1080p for a preview (default: 1280)")
     parser.add_argument("--camera-width", type=int, default=CAMERA_MAX_WIDTH,
                         help="downscale the preview to this width "
                              f"(default: {CAMERA_MAX_WIDTH}); lower = less CPU")

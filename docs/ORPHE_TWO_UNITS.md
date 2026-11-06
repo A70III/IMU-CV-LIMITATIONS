@@ -439,7 +439,29 @@ pyobjc-framework-AVFoundation   # อ่าน/ตั้ง format กล้อ�
 ```
 
 - encode JPEG ครั้งเดียวในเธรดกล้อง → หลาย browser ดูพร้อมกันต้นทุนเท่าเดิม
-- วัดจริง: native 1920x1080, preview 960 px, **30.1–30.2 fps**, ~1.15 MB/s, CPU ~48% ของ 1 core
+- วัดจริง: capture **1280x720** (AVFoundation backend ใน `active/camera.py`), preview 960 px,
+  **~30 fps**, ~40 KB/เฟรม, CPU ~45% ของ 1 core
+- หน้าเว็บ **retry เอง** ถ้า stream หลุด (onerror → ต่อใหม่ทุก 2 วิ, watchdog ถ้า frame ไม่ขยับ 3 วิ)
 - หน้าเว็บมีปุ่ม **"match sensor rate to camera"** → ตั้ง nominal Hz ตาม fps กล้องที่วัดได้
   (ตอบโจทย์ "เก็บ Hz ให้เท่า fps กล้อง" ที่ระดับ UI; ตัว resample จริงอยู่ที่ `record_session.py`)
 - ถ้ายังไม่เปิดสิทธิ์กล้อง จะขึ้น 503 + ข้อความบอกสาเหตุบนการ์ด
+
+
+### 10.2 เปลี่ยน backend กล้องเป็น AVFoundation (`active/camera.py`)
+
+`cv2.VideoCapture(index)` ใช้ไม่ได้จริงกับงานนี้:
+
+| ปัญหา | อาการที่เจอ |
+|---|---|
+| index ไม่ตรงกับลำดับอุปกรณ์ของ AVFoundation | cv2 index 0 = iPhone แต่ AVFoundation เรียง FaceTime มาก่อน |
+| เลือก format ไม่ได้ | iPhone ถูกเปิดที่ 1920x1080 เสมอ แม้ preview แค่ 960 px |
+| ไม่รู้ว่าได้กล้องตัวไหน | พอเสียบสาย iPhone หายจาก list แล้ว index 0 กลายเป็น FaceTime โดยไม่แจ้ง |
+
+`active/camera.py` แก้ด้วย AVFoundation ตรงๆ:
+
+- เลือกอุปกรณ์จาก **ชื่อหรือ model id** (`--camera-name iPhone` match `iPhone14,5`) ถ้าไม่เจอ → ใช้ตัวแรก
+- เลือก format ตาม `--camera-capture-width` (default 1280) — **ต้องสั่ง `setActiveFormat` หลัง `startRunning()`**
+  ถ้าสั่งก่อนหน้าจะถูก preset ทับ กลับไป 1920x1080 (นี่คือบั๊กที่เจอและแก้แล้ว)
+- เก็บ **PTS ของทุกเฟรม** (`last_pts`) ไว้ใช้ตอน align กับ IMU ในอนาคต
+- **watchdog**: ไม่มีเฟรม 3 วิ → ปิด session แล้วเปิดใหม่เอง (`reopens` ใน `/camera`)
+- `addInput:`/`addOutput:` คืน void — ต้องเช็ค `canAddInput:`/`canAddOutput:` ก่อน ไม่งั้นจะเข้าใจผิดว่าล้มเหลว
