@@ -5,6 +5,8 @@
 | ไฟล์ | เนื้อหา |
 |---|---|
 | [ORPHE_TWO_UNITS.md](ORPHE_TWO_UNITS.md) | ORPHE CORE 2 เครื่อง: mapping address/LR, อาการสแกนพลาด, service UUID ไม่ตรง, วิธีใช้ `active/connect_two_devices.py` |
+| [recording/README.md](recording/README.md) | การบันทึก session: แต่ละไฟล์คืออะไร, 3 นาฬิกา (`t_ms`/`host_ms`/`pts_s`), ซิงก์วิดีโอกับ IMU, ตัวเลขที่ต้องดูหลังอัด |
+| [recording/CSV_COLUMNS.md](recording/CSV_COLUMNS.md) | รายละเอียดทุกคอลัมน์ของทุกไฟล์ที่อัด (หน่วย, สูตร, ที่มา) + โค้ด pandas ที่ใช้ซิงก์ |
 
 ## แนวทางจด
 

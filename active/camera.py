@@ -40,15 +40,23 @@ So: 1920x1080 @ 60 fps and 1280x720 @ 60 fps both work. 640x480@60 does not
 (24.8 fps measured). The built-in FaceTime HD camera is 30 fps max.
 """
 
+import csv
 import threading
 import time
+from pathlib import Path
 
 import AVFoundation as AVF
 import Quartz
-from CoreMedia import CMTimeMake
-from Foundation import NSObject
+from CoreMedia import CMTimeMake, CMTimeSubtract
+from Foundation import NSObject, NSURL
 from libdispatch import dispatch_queue_create, DISPATCH_QUEUE_SERIAL
 import objc
+
+# Recording: H.264 in the MP4 container, encoded by VideoToolbox on the GPU side
+# of things. 12 Mbit/s is ~5.4 GB/h for 1080p60 and looks like the phone's own
+# footage; the preview's JPEG quality does not apply to the recorded stream.
+VIDEO_BITRATE = 12_000_000
+VIDEO_KEYFRAME_INTERVAL = 60   # one keyframe per second at 60 fps
 
 FRAME_WATCHDOG_SEC = 3.0     # no frames for this long -> reopen the device
 OPEN_TIMEOUT_SEC = 8.0       # no first frame after opening -> report an error
@@ -81,12 +89,243 @@ class _Sink(NSObject):
             pass  # never raise into the capture queue
 
 
+class VideoRecorder:
+    """Writes every captured frame to `<dir>/camera.mp4` plus a frame index.
+
+    Deliberately takes the CVPixelBuffer straight from the capture callback
+    instead of going through the preview's JPEG path: the preview deliberately
+    drops frames down to `preview_fps`, and a recording must not.
+
+    `camera_index.csv` is the piece that makes IMU/video alignment possible at
+    all: for every frame that is actually in the file, it records the frame's
+    own presentation timestamp and the host clock when it arrived. A uniform
+    `frames / fps` assumption cannot survive a dropped frame; the index can.
+    """
+
+    def __init__(self, directory, bitrate=VIDEO_BITRATE):
+        self.dir = Path(directory)
+        self.mp4_path = self.dir / "camera.mp4"
+        self.index_path = self.dir / "camera_index.csv"
+        self.bitrate = bitrate
+        self._fh = open(self.index_path, "w", newline="")
+        self._csv = csv.writer(self._fh)
+        self._csv.writerow(["frame_no", "pts_s", "pts_rel_s", "host_ms",
+                            "w", "h", "gap_ms"])
+        self._writer = None
+        self._input = None
+        self._adaptor = None
+        self._pool = None
+        self._t0_pts = None
+        self._last_rel_s = None
+        self._copy_mode = False
+        self._done = False
+        self._lock = threading.Lock()
+        self.width = 0
+        self.height = 0
+        self.frames = 0
+        self.writer_skips = 0
+        self.append_failures = 0
+        self.error = None
+        self.started_at = None
+        self.last_host_ms = 0.0
+
+    # -- capture queue ----------------------------------------------------- #
+    def frame(self, pix, ts, t0_mono):
+        """Append one frame. Called on the AVFoundation capture queue."""
+        host_ms = (time.monotonic() - t0_mono) * 1000.0
+        with self._lock:
+            if self._done:
+                return
+            if self._writer is None and not self._open(pix):
+                return
+            if self._input is None or not self._input.isReadyForMoreMediaData():
+                self.writer_skips += 1
+                return
+            if self._t0_pts is None:
+                self._t0_pts = ts          # frame 0 is t=0 in the file and in the index
+                # The session origin IS the first frame's PTS, so samples must be
+                # appended with their absolute time - the writer subtracts the
+                # origin itself. Appending relative times here yields a file whose
+                # track duration is 0 (QuickTime shows 0:00), which is exactly the
+                # bug this comment exists to keep from coming back.
+                self._writer.startSessionAtSourceTime_(ts)
+                self.started_at = time.monotonic()
+            if not self._append(pix, ts):
+                self.append_failures += 1
+                if self.append_failures == 1:
+                    print(f"  camera: video append failed: {self._writer.error()}")
+                if self.append_failures > 30 and self.error is None:
+                    self.error = "every video append fails - recording stopped"
+                    self._done = True
+                return
+
+            rel = CMTimeSubtract(ts, self._t0_pts)
+            rel_s = float(rel.value) / float(rel.timescale) if rel.timescale else 0.0
+            gap_ms = 0.0 if self._last_rel_s is None else (rel_s - self._last_rel_s) * 1000.0
+            self._last_rel_s = rel_s
+            pts_s = float(ts.value) / float(ts.timescale) if ts.timescale else 0.0
+            self._csv.writerow([self.frames, f"{pts_s:.6f}", f"{rel_s:.6f}",
+                                f"{host_ms:.3f}", self.width, self.height,
+                                f"{gap_ms:.3f}"])
+            self.frames += 1
+            self.last_host_ms = host_ms
+
+    # -- writer ------------------------------------------------------------ #
+    def _open(self, pix):
+        self.width = Quartz.CVPixelBufferGetWidth(pix)
+        self.height = Quartz.CVPixelBufferGetHeight(pix)
+        if not self.width or not self.height:
+            self.error = "empty pixel buffer"
+            return False
+        try:
+            self.mp4_path.unlink()      # AVAssetWriter refuses an existing file
+        except FileNotFoundError:
+            pass
+        url = NSURL.fileURLWithPath_(str(self.mp4_path))
+        writer, err = AVF.AVAssetWriter.assetWriterWithURL_fileType_error_(
+            url, AVF.AVFileTypeMPEG4, None)
+        if writer is None:
+            self.error = f"AVAssetWriter: {err}"
+            return False
+        settings = {
+            AVF.AVVideoCodecKey: AVF.AVVideoCodecTypeH264,
+            AVF.AVVideoWidthKey: self.width,
+            AVF.AVVideoHeightKey: self.height,
+            AVF.AVVideoCompressionPropertiesKey: {
+                AVF.AVVideoAverageBitRateKey: self.bitrate,
+                AVF.AVVideoMaxKeyFrameIntervalKey: VIDEO_KEYFRAME_INTERVAL,
+                AVF.AVVideoProfileLevelKey: AVF.AVVideoProfileLevelH264HighAutoLevel,
+            },
+        }
+        inp = AVF.AVAssetWriterInput.assetWriterInputWithMediaType_outputSettings_(
+            AVF.AVMediaTypeVideo, settings)
+        inp.setExpectsMediaDataInRealTime_(True)
+        attrs = {
+            Quartz.kCVPixelBufferPixelFormatTypeKey: Quartz.kCVPixelFormatType_32BGRA,
+            Quartz.kCVPixelBufferWidthKey: self.width,
+            Quartz.kCVPixelBufferHeightKey: self.height,
+        }
+        adaptor = (AVF.AVAssetWriterInputPixelBufferAdaptor
+                   .assetWriterInputPixelBufferAdaptorWithAssetWriterInput_sourcePixelBufferAttributes_(
+                       inp, attrs))
+        writer.addInput_(inp)
+        if not writer.startWriting():
+            self.error = f"startWriting: {writer.error()}"
+            return False
+        self._writer, self._input, self._adaptor = writer, inp, adaptor
+        self._pool = adaptor.pixelBufferPool()
+        return True
+
+    def _append(self, pix, rel):
+        if not self._copy_mode:
+            if self._adaptor.appendPixelBuffer_withPresentationTime_(pix, rel):
+                return True
+            # The camera hands us IOSurface-backed buffers; if the encoder will
+            # not take them directly, copy through a pool of our own instead of
+            # losing the take.
+            self._copy_mode = self._pool is not None
+            if not self._copy_mode:
+                return False
+        return self._append_copy(pix, rel)
+
+    def _append_copy(self, pix, rel):
+        w = Quartz.CVPixelBufferGetWidth(pix)
+        h = Quartz.CVPixelBufferGetHeight(pix)
+        status, dst = Quartz.CVPixelBufferPoolCreatePixelBuffer(None, self._pool, None)
+        if status != 0 or dst is None:
+            return False
+        Quartz.CVPixelBufferLockBaseAddress(pix, 1)
+        Quartz.CVPixelBufferLockBaseAddress(dst, 0)
+        try:
+            src_stride = Quartz.CVPixelBufferGetBytesPerRow(pix)
+            dst_stride = Quartz.CVPixelBufferGetBytesPerRow(dst)
+            src = memoryview(Quartz.CVPixelBufferGetBaseAddress(pix)
+                             .as_buffer(Quartz.CVPixelBufferGetDataSize(pix))).cast("B")
+            dstv = memoryview(Quartz.CVPixelBufferGetBaseAddress(dst)
+                              .as_buffer(Quartz.CVPixelBufferGetDataSize(dst))).cast("B")
+            row_bytes = w * 4
+            for row in range(h):
+                dstv[row * dst_stride: row * dst_stride + row_bytes] = \
+                    src[row * src_stride: row * src_stride + row_bytes]
+        finally:
+            Quartz.CVPixelBufferUnlockBaseAddress(dst, 0)
+            Quartz.CVPixelBufferUnlockBaseAddress(pix, 1)
+        return bool(self._adaptor.appendPixelBuffer_withPresentationTime_(dst, rel))
+
+    # -- lifecycle --------------------------------------------------------- #
+    def _read_back_duration(self):
+        """Duration as the OS sees it - the only number a player will agree with.
+
+        Trusting our own frame count hid a real bug once (a playable-looking mp4
+        with a 0 s track). Checking the file after closing costs one AVURLAsset.
+        """
+        try:
+            asset = AVF.AVURLAsset.URLAssetWithURL_options_(
+                NSURL.fileURLWithPath_(str(self.mp4_path)), None)
+            d = asset.duration()
+            return float(d.value) / float(d.timescale) if d.timescale else 0.0
+        except Exception:
+            return 0.0
+
+    def flush(self):
+        try:
+            self._fh.flush()
+        except OSError:
+            pass
+
+    def close(self):
+        with self._lock:
+            self._done = True
+            writer, inp = self._writer, self._input
+            self._writer = self._input = None
+        if writer is not None and inp is not None:
+            inp.markAsFinished()
+            finished = threading.Event()
+            writer.finishWritingWithCompletionHandler_(lambda: finished.set())
+            finished.wait(timeout=15.0)
+            if writer.status() not in (2,):  # 2 = AVAssetWriterStatusCompleted
+                self.error = self.error or f"finishWriting: {writer.error()}"
+        self.verified_duration_s = self._read_back_duration()
+        if self.frames and not self.verified_duration_s:
+            self.error = self.error or (
+                "the finished file reports a duration of 0 s - the sample "
+                "timestamps do not agree with the session start")
+        self.flush()
+        try:
+            self._fh.close()
+        except OSError:
+            pass
+        return self.status()
+
+    def status(self):
+        size = self.mp4_path.stat().st_size if self.mp4_path.exists() else 0
+        duration = 0.0
+        if self._last_rel_s is not None:
+            duration = self._last_rel_s
+        return {
+            "file": str(self.mp4_path),
+            "index": str(self.index_path),
+            "width": self.width,
+            "height": self.height,
+            "frames": self.frames,
+            "writer_skips": self.writer_skips,
+            "append_failures": self.append_failures,
+            "duration_s": round(duration, 3),
+            "verified_duration_s": round(getattr(self, "verified_duration_s", 0.0), 3),
+            "measured_fps": round(self.frames / duration, 2) if duration > 0 else 0.0,
+            "bytes": size,
+            "copy_mode": self._copy_mode,
+            "error": self.error,
+        }
+
+
 class CameraSource:
     """Keeps the newest JPEG of a camera; browser clients share one encode."""
 
     def __init__(self, name_hint="iPhone", max_width=960, quality=70,
                  capture_width=1920, capture_height=1080, fps=TARGET_FPS,
-                 preview_fps=PREVIEW_FPS, allow_fallback=False):
+                 preview_fps=PREVIEW_FPS, allow_fallback=False,
+                 video_bitrate=VIDEO_BITRATE):
         self.name_hint = name_hint
         self.max_width = max_width
         self.quality = quality
@@ -94,6 +333,7 @@ class CameraSource:
         self.capture_height = capture_height
         self.fps_target = fps
         self.preview_fps = preview_fps
+        self.video_bitrate = video_bitrate
         # Silently switching to the built-in camera when the phone is asleep is
         # worse than showing nothing: you think you are recording the iPhone.
         self.allow_fallback = allow_fallback
@@ -124,6 +364,11 @@ class CameraSource:
         self._last_nudge = 0.0
         self._nudges = 0
         self._thread = None
+
+        # recording (frames are handed over on the capture queue)
+        self._rec = None
+        self._rec_t0 = 0.0
+        self._rec_lock = threading.Lock()
 
         # AVFoundation state (only touched by the worker thread)
         self._session = None
@@ -174,7 +419,35 @@ class CameraSource:
             "reopens": self.reopens,
             "last_pts": self.last_pts,
             "seq": seq,
+            "recording": self._rec is not None,
         }
+
+    # -- recording --------------------------------------------------------- #
+    def start_recording(self, directory, t0, bitrate=None):
+        """Write every captured frame to `<directory>/camera.mp4`.
+
+        `t0` is the session origin (`time.monotonic`) that the IMU rows count
+        from, so both streams share one host time base.
+        """
+        rec = VideoRecorder(directory, bitrate=bitrate or self.video_bitrate)
+        with self._rec_lock:
+            self._rec_t0 = t0
+            self._rec = rec
+        return rec
+
+    def stop_recording(self):
+        with self._rec_lock:
+            rec, self._rec = self._rec, None
+        return rec.close() if rec is not None else None
+
+    def recording_status(self):
+        rec = self._rec
+        return rec.status() if rec is not None else None
+
+    def flush_recording(self):
+        rec = self._rec
+        if rec is not None:
+            rec.flush()
 
     def wait_frame(self, last_seq, timeout=1.0):
         """Block until a frame newer than `last_seq` is available."""
@@ -400,6 +673,15 @@ class CameraSource:
             return
         ts = AVF.CMSampleBufferGetPresentationTimeStamp(buffer)
         pts = float(ts.value) / float(ts.timescale) if ts.timescale else None
+
+        # Recording taps the buffer here, before the preview's downscale and its
+        # preview_fps gate: the recorded stream must keep every captured frame.
+        rec = self._rec
+        if rec is not None:
+            try:
+                rec.frame(pix, ts, self._rec_t0)
+            except Exception as exc:   # never break the preview over a video error
+                print(f"  camera: recorder error {type(exc).__name__}: {exc}")
 
         Quartz.CVPixelBufferLockBaseAddress(pix, 1)  # 1 = read only
         try:

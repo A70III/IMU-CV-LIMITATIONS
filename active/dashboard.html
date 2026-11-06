@@ -56,7 +56,7 @@
              text-transform: uppercase; }
   .card h2 small { font-size: 11px; font-weight: 400; letter-spacing: 0;
                    text-transform: none; color: #6e7781; margin-left: 6px; }
-  .card .body { padding: 0 16px 14px; }
+  .card .body { padding: 0 16px 14px; min-width: 0; }
   .subtle { font-size: 11px; color: #6e7781; word-break: break-all; }
 
   /* ---- camera ---- */
@@ -87,11 +87,16 @@
   .badge.warn { color: #7d4e00; border-color: #f0c36d; background: #fff8c5; }
   .badge.off { color: #a40e26; border-color: #ff8182; background: #ffebe9; }
 
-  .cols { display: grid; grid-template-columns: 1fr 1fr; gap: 4px 18px; }
-  .kv { display: grid; grid-template-columns: max-content 1fr; column-gap: 10px;
-        row-gap: 1px; font-size: 12.5px; }
-  .kv .k { color: #6e7781; }
-  .kv .v { font-variant-numeric: tabular-nums; }
+    .cols { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr));
+            gap: 4px 18px; min-width: 0; }
+  /* Values change every sample. A max-content/auto column would resize with every
+     digit change and shove the layout around, so the value cell is a fixed slice
+     of the grid and long text is clipped instead of pushing its neighbours. */
+  .kv { display: grid; grid-template-columns: max-content minmax(0, 1fr); column-gap: 10px;
+        row-gap: 1px; font-size: 12.5px; min-width: 0; }
+  .kv .k { color: #6e7781; white-space: nowrap; }
+  .kv .v { font-variant-numeric: tabular-nums; white-space: nowrap; min-width: 0;
+           overflow: hidden; text-overflow: ellipsis; }
   .kv .v.big { font-size: 13.5px; color: #0550ae; }
   canvas { width: 100%; height: 96px; display: block; margin: 10px 0 2px;
            background: #fbfcfd; border: 1px solid #eaeef2; border-radius: 6px; }
@@ -104,6 +109,14 @@
        border-top: 1px solid #eaeef2; padding-top: 8px; }
   .drop-hot { color: #cf222e; font-weight: 600; }
   .wait { color: #6e7781; padding: 28px 0; text-align: center; }
+  .btn.rec { border-color: #cf222e; color: #cf222e; font-weight: 600; }
+  .btn.rec[disabled] { opacity: .45; }
+  .recbar { font: 12px/1.7 ui-monospace, SFMono-Regular, Menlo, monospace;
+            padding: 6px 14px; background: #fff5f5; color: #82071e;
+            font-variant-numeric: tabular-nums;
+            border-bottom: 1px solid #ffcecb; word-break: break-all; }
+  .recbar.ok { background: #f0fff4; color: #116329; border-color: #c6efcd; }
+  .recbar b { font-weight: 600; }
 </style>
 </head>
 <body>
@@ -116,10 +129,16 @@
   <div class="controls">
     <label>nominal <input id="hz" type="number" min="1" max="2000" step="1" value="60"> Hz</label>
     <button class="btn" id="cam-usefps" type="button">= camera fps</button>
+    <label>session <input id="session-name" type="text" placeholder="walk-01"
+                          size="10" maxlength="60" spellcheck="false"></label>
+    <button class="btn rec" id="rec-start" type="button">● record</button>
+    <button class="btn" id="rec-stop" type="button" disabled>■ stop</button>
     <button class="btn" id="reconnect-all" type="button">reconnect all</button>
+    <a class="btn" href="/columns" target="_blank">ดูลายละเอียดคอลัมน์ CSV →</a>
     <a class="btn" href="/notes">ข้อจำกัด &amp; วิธีใช้ →</a>
   </div>
 </div>
+<div id="rec-status" class="recbar" style="display:none"></div>
 
 <main id="row">
   <!-- camera (unit cards are inserted before this one) -->
@@ -169,6 +188,7 @@ const SENSOR_FIELDS = [
 const FLOW_FIELDS = [
   ['rate', 'rate'], ['% of nominal', 'devi'],
   ['samples', 'samples'], ['lost / drops', 'lostdrops'],
+  ['reconnect', 'retry'],
 ];
 const DEVICE_FIELDS = [
   ['battery', 'battery'], ['LR · REC · auto', 'flags'],
@@ -307,7 +327,7 @@ function render(snap) {
     setField(el, 'acc', `${fmt(ax)}, ${fmt(ay)}, ${fmt(az)}`);
     setField(el, 'amag', Math.hypot(ax, ay, az).toFixed(3) + ' g');
     setField(el, 'gyro', u.gyro.map((v) => fmt(v, 1)).join(', '));
-    setField(el, 'quat', u.quat.map((v) => v.toFixed(3)).join(' '));
+    setField(el, 'quat', u.quat.map((v) => v.toFixed(2)).join(' '));
 
     setField(el, 'rate', `${u.rate.toFixed(1)} Hz`);
     const pct = (u.rate / nominalHz()) * 100;
@@ -318,6 +338,21 @@ function render(snap) {
     const ld = el.querySelector('[data-f="lostdrops"]');
     ld.textContent = `${u.lost} / ${u.drops}`;
     ld.classList.toggle('drop-hot', u.drops > 0);
+
+    // why a unit is missing, and when the next attempt is
+    const rt = el.querySelector('[data-f="retry"]');
+    if (u.connected) {
+      rt.textContent = u.attempts ? `${u.attempts} failed try(s)` : '—';
+      rt.classList.remove('drop-hot');
+      rt.title = u.last_error || '';
+    } else {
+      const parts = [];
+      if (u.attempts) parts.push(`${u.attempts} try(s)`);
+      if (u.next_try_s !== null && u.next_try_s !== undefined) parts.push(`next in ${u.next_try_s}s`);
+      rt.textContent = parts.length ? parts.join(' · ') : 'waiting';
+      rt.classList.add('drop-hot');
+      rt.title = u.last_error || 'not advertising - press the button on the unit';
+    }
 
     setField(el, 'battery', `${u.battery_text} (raw ${u.battery})`);
     setField(el, 'flags', `${u.lr} · ${u.rec} · ${u.auto_run}`);
@@ -334,7 +369,7 @@ function render(snap) {
     link.textContent = u.connected ? 'link ok' : 'link down';
     const flow = el.querySelector('.flow');
     flow.className = 'badge flow ' + (stale ? 'off' : 'on');
-    flow.textContent = stale ? 'no data' : 'streaming';
+    flow.textContent = stale ? (u.connected ? 'no data' : 'link down') : 'streaming';
     const bat = el.querySelector('.battery');
     bat.className = 'badge battery '
       + (u.battery_text === 'HIGH' ? 'on' : u.battery_text === 'MID' ? 'warn' : 'off');
@@ -357,7 +392,105 @@ function render(snap) {
     ? `${live}/${snap.units.length} streaming @ ${nominalHz()} Hz nominal · `
       + `${drops} link drop(s) · up ${snap.uptime_s}s`
     : `no live sensor data · ${drops} drop(s) — กดปุ่มที่ตัวเครื่อง`;
+
+  renderRecord(snap.record);
 }
+
+// ---- recording ----------------------------------------------------------
+const nameInput = document.getElementById('session-name');
+const recStart = document.getElementById('rec-start');
+const recStop = document.getElementById('rec-stop');
+const recBar = document.getElementById('rec-status');
+let recPending = false;
+
+try {
+  const savedName = localStorage.getItem('orphe.session_name');
+  if (savedName) nameInput.value = savedName;
+} catch (e) {}
+nameInput.addEventListener('input', () => {
+  try { localStorage.setItem('orphe.session_name', nameInput.value); } catch (e) {}
+});
+
+function recBusy(on) {
+  recStart.disabled = on;
+  recStop.disabled = !on;
+  recStart.textContent = on ? '● recording' : '● record';
+}
+
+function showRec(html, ok) {
+  recBar.style.display = 'block';
+  recBar.className = 'recbar' + (ok ? ' ok' : '');
+  recBar.innerHTML = html;
+}
+
+function renderRecord(rec) {
+  if (!rec) { recBar.style.display = 'none'; if (!recPending) recBusy(false); return; }
+  if (rec.recording) {
+    const parts = rec.units.map((u) => {
+      const cov = u.grid_coverage_pct;
+      return `${u.label} ${u.samples} raw / ${u.grid_rows} of ${u.grid_expected} grid`
+        + (cov === null ? '' : ` (${cov.toFixed(0)}%)`);
+    });
+    const v = rec.video || {};
+    showRec(`● ${rec.name} · ${rec.elapsed_s.toFixed(1)}s · ${parts.join(' · ')}`
+      + ` · video ${v.frames ?? 0}f ${v.measured_fps ?? 0}fps`
+      + (rec.warning ? ` · ! ${rec.warning}` : '')
+      + (rec.error ? ` · ! ${rec.error}` : ''), !rec.error);
+    recPending = false;
+    recBusy(true);
+  } else if (!recPending) {
+    recBusy(false);
+  }
+}
+
+recStart.addEventListener('click', () => {
+  recPending = true;
+  recBusy(true);
+  showRec('กำลังเปิดเทค + กระพริบ LED 3 ครั้ง (marker)…', true);
+  const url = '/record/start?hz=' + encodeURIComponent(nominalHz())
+    + '&name=' + encodeURIComponent(nameInput.value || '');
+  fetch(url)
+    .then((r) => r.json())
+    .then((res) => {
+      recPending = false;
+      if (!res.ok) {
+        recBusy(false);
+        showRec('เริ่มอัดไม่ได้: ' + (res.error || 'unknown error'), false);
+        return;
+      }
+      recBusy(true);
+      showRec(`● อัดอยู่: <b>${res.session.name}</b> · ${res.session.hz} Hz · `
+        + `${res.session.units.length} unit(s)<br>${res.session.dir}`, true);
+    })
+    .catch((e) => { recPending = false; recBusy(false); showRec('เริ่มอัดไม่ได้: ' + e, false); });
+});
+
+recStop.addEventListener('click', () => {
+  recPending = true;
+  recBusy(false);
+  showRec('กำลังปิดเทค + กระพริบ LED 1 ครั้ง (marker จบ)…', true);
+  fetch('/record/stop')
+    .then((r) => r.json())
+    .then((res) => {
+      recPending = false;
+      if (!res.ok) { showRec('หยุดไม่ได้: ' + (res.error || '?'), false); return; }
+      const s = res.session;
+      const lines = s.units.map((u) => `${u.label}: ${u.samples} raw samples `
+        + `(${u.measured_hz} Hz) · grid ${u.grid_rows}/${u.grid_expected} `
+        + `(${u.grid_coverage_pct}%) · loss ${u.packet_loss_events} event(s)`);
+      const v = s.video || {};
+      if (v.frames !== undefined) {
+        lines.push(`video: ${v.frames} frames ${v.width}x${v.height} `
+          + `${v.measured_fps} fps · ${((v.bytes || 0) / 1e6).toFixed(0)} MB`
+          + (v.error ? ` · ! ${v.error}` : ''));
+      }
+      if (s.error) lines.push('error: ' + s.error);
+      if (s.warning) lines.push('warning: ' + s.warning);
+      showRec(`■ จบเทค: <b>${s.name}</b> · ${s.elapsed_s}s<br>`
+        + lines.join('<br>') + `<br>${s.dir}`, !s.error);
+    })
+    .catch((e) => { recPending = false; showRec('หยุดไม่ได้: ' + e, false); });
+});
 
 // ---- camera preview ------------------------------------------------------
 // Single JPEGs polled from /frame.jpg instead of an MJPEG <img src="/stream.mjpg">.
@@ -451,9 +584,6 @@ setInterval(pollCamera, 1000);
 document.getElementById('cam-usefps').addEventListener('click', () => {
   if (camFps > 0) { hzInput.value = Math.round(camFps); applyHz(); pollCamera(); }
 });
-
-pollCamera();
-setInterval(pollCamera, 1000);
 
 // ---- reconnect -----------------------------------------------------------
 function reconnect(target, btn) {

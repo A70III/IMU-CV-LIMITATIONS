@@ -28,5 +28,11 @@ orphe_devices.json
 *.log
 !legacy/Data/**
 
-# recorded sessions (raw + resampled CSV)
+# recorded sessions: IMU CSVs, raw BLE payloads and 1080p video (gigabytes)
+# -- never commit a take. 'recordings/' alone already covers this path; the
+# explicit line keeps the intent obvious next to the code that writes it.
 recordings/
+active/recordings/
+
+# recorded video
+*.mp4

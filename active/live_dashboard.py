@@ -16,8 +16,19 @@ Usage
     .venv/bin/python active/live_dashboard.py --port 9000 --no-browser
     .venv/bin/python active/live_dashboard.py --led           # light both LEDs while streaming
     .venv/bin/python active/live_dashboard.py --hz 100        # static nominal rate shown in the UI
+    .venv/bin/python active/live_dashboard.py --out active/recordings \
+        --max-seconds 600 --video-bitrate 12
 
 Then open http://127.0.0.1:8765/ (it opens itself unless --no-browser).
+
+Recording
+---------
+The two buttons in the top bar open and close a take: IMU CSVs, the raw BLE
+payloads and a 1080p60 H.264 video, all in one folder named after the session
+field (`recorder.py` documents the layout). A take needs the camera at
+1920x1080 - without it the page refuses to start rather than write half a
+dataset. While a take is open, BLE scanning is disabled because an active scan
+drags the camera from 60 fps down to ~32.
 
 Design notes
 ------------
@@ -43,6 +54,7 @@ import time
 import webbrowser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import unquote
 
 ACTIVE_DIR = Path(__file__).resolve().parent
 LEGACY_DIR = ACTIVE_DIR.parent / "legacy"
@@ -55,10 +67,13 @@ from bleak.exc import BleakError  # noqa: E402
 from connect_two_devices import (  # noqa: E402
     connect_one,
     known_devices,
+    release,
     scan_for_devices,
     unit_label,
     unit_number,
 )
+import sensor_bus  # noqa: E402
+from recorder import SESSION_ROOT, SessionRecorder  # noqa: E402
 from orphe_core import Orphe  # noqa: E402
 
 DEFAULT_PORT = 8765
@@ -70,14 +85,25 @@ CAMERA_JPEG_QUALITY = 70
 # a display setting, not something we push to the units: they stream at their own
 # fixed rate (v3 = 4 samples per packet at ~50 packets/s = ~200 Hz).
 DEFAULT_NOMINAL_HZ = 200
+
+# Recording: where takes land and how large the video stream may get. The video
+# is H.264 at the camera's native capture resolution (1920x1080@60 by default),
+# encoded by AVAssetWriter - the preview's 960 px JPEG path is not involved.
+RECORD_ROOT = SESSION_ROOT
+VIDEO_BITRATE_MBPS = 12
 PAGE_PATH = ACTIVE_DIR / "dashboard.html"
 NOTES_PATH = ACTIVE_DIR / "notes.html"
-RETRY_SEC = 4.0            # how often the manager retries a missing unit
+COLUMNS_PATH = ACTIVE_DIR.parent / "docs" / "recording" / "CSV_COLUMNS.md"
+MONITOR_SEC = 1.0          # main loop tick: how fast a drop is noticed
+# Per-unit reconnect backoff. A unit that is awake comes back on the first or
+# second try; one that is asleep fails forever, and hammering it only keeps the
+# BLE stack busy (and the radio away from the camera).
+BACKOFF_SEC = (2.0, 4.0, 8.0, 15.0, 30.0)
+SCAN_MIN_INTERVAL = 15.0   # never scan more often than this (it costs the camera)
 # BLE scanning and the Continuity Camera share the radio: measured, an active
 # scan drags the iPhone from 60 fps down to ~32 fps. While the camera is live we
 # therefore scan less often and for shorter windows.
 CAMERA_BUSY_SCAN_SEC = 5.0
-CAMERA_BUSY_RETRY_SEC = 15.0
 STALE_SEC = 1.5            # UI marks a unit stale after this long without samples
 PUSH_MIN_INTERVAL = 0.03   # cap SSE pushes at ~33 Hz
 RSSI_INTERVAL = 2.0        # linked RSSI refresh
@@ -118,6 +144,9 @@ class Store:
                 "rssi": None,
                 "mtu": mtu,
                 "last_seen": 0.0,
+                "attempts": 0,
+                "last_error": None,
+                "next_try_s": None,
             })
             unit.update(self._device_fields(info))
             self._version += 1
@@ -178,6 +207,27 @@ class Store:
     def set_quat(self, address, w, x, y, z):
         self._write(address, "quat", (w, x, y, z))
 
+    def set_retry(self, address, attempts, error, next_in_s):
+        """Reconnect state, so the page can say why a unit is missing."""
+        with self._lock:
+            unit = self._units.get(address)
+            if unit is None:
+                # a unit that never connected has no row yet
+                unit = self._units[address] = {
+                    "address": address, "label": unit_label(address),
+                    "number": unit_number(address), "connected": False,
+                    "acc": (0.0, 0.0, 0.0), "gyro": (0.0, 0.0, 0.0),
+                    "quat": (1.0, 0.0, 0.0, 0.0), "samples": 0, "rate": 0.0,
+                    "lost": 0, "drops": 0, "rssi": None, "mtu": None,
+                    "last_seen": 0.0, "battery": 0, "lr": 0, "rec": 0,
+                    "auto_run": 0, "led": 0, "log_high": 0, "log_low": 0,
+                    "acc_range": None, "gyro_range": None,
+                }
+            unit["attempts"] = attempts
+            unit["last_error"] = error
+            unit["next_try_s"] = None if next_in_s is None else round(next_in_s, 1)
+            self._version += 1
+
     def note_loss(self, address):
         with self._lock:
             unit = self._units.get(address)
@@ -223,6 +273,9 @@ class Store:
                     "acc_range": unit["acc_range"],
                     "gyro_range": unit["gyro_range"],
                     "age_ms": None if age is None else round(age * 1e3, 1),
+                    "attempts": unit.get("attempts", 0),
+                    "last_error": unit.get("last_error"),
+                    "next_try_s": unit.get("next_try_s"),
                 })
             return {
                 "v": self._version,
@@ -237,6 +290,52 @@ class Store:
 
 STORE = Store()
 
+# The take in progress (or the last one, so the UI can show its summary).
+RECORDER = None
+"""`recorder.SessionRecorder | None`"""
+
+# Addresses whose dashboard sinks are already on the bus. `attach()` runs again
+# after every reconnect, and subscribing twice would double-count samples.
+_STORE_WIRED = set()
+
+
+def recording():
+    return RECORDER is not None and RECORDER.recording
+
+
+def note_loss(address, prev_serial, cur_serial):
+    STORE.note_loss(address)
+    if recording():
+        RECORDER.on_unit_lost(prev_serial, cur_serial)
+
+
+def wire_unit(orphe, address, info):
+    """Point one unit's callbacks at the sensor bus.
+
+    `orphe_core.Orphe` stores exactly one callback per data type, so whoever
+    wants a stream has to share that slot. The bus keeps the dashboard's sinks
+    and the recorder's sinks side by side, and - because it is keyed by address,
+    not by instance - a unit that reconnects keeps feeding the open session.
+    """
+    if address not in _STORE_WIRED:
+        _STORE_WIRED.add(address)
+        sensor_bus.subscribe(address, "cacc", lambda v: STORE.set_acc(address, v.x, v.y, v.z))
+        sensor_bus.subscribe(address, "cgyro", lambda v: STORE.set_gyro(address, v.x, v.y, v.z))
+        sensor_bus.subscribe(address, "quat", lambda v: STORE.set_quat(address, v.w, v.x, v.y, v.z))
+
+    sensor_bus.install_raw_packet_hook(orphe, address)
+    orphe.set_got_acc_callback(sensor_bus.fan(address, "acc"))
+    orphe.set_got_converted_acc_callback(sensor_bus.fan(address, "cacc"))
+    orphe.set_got_gyro_callback(sensor_bus.fan(address, "gyro"))
+    orphe.set_got_converted_gyro_callback(sensor_bus.fan(address, "cgyro"))
+    orphe.set_got_quat_callback(sensor_bus.fan(address, "quat"))
+    orphe.set_lost_data_callback(lambda prev, cur: note_loss(address, prev, cur))
+    orphe.set_on_disconnect_callback(lambda: STORE.set_connected(address, False))
+
+    if recording():
+        # a unit that came up mid-take joins the same folder
+        RECORDER.attach_unit(address, unit_label(address), unit_number(address), info)
+
 
 # --------------------------------------------------------------------------- #
 # BLE side
@@ -247,6 +346,10 @@ class Hub:
     def __init__(self, args):
         self.args = args
         self.orphes = {}
+        self.infos = {}
+        self.retry = {}          # address -> {attempts, next, error}
+        self.connecting = set()  # addresses with a connect in flight
+        self._last_scan = 0.0
         self.candidates = dict(known_devices(use_cache=True))
 
     async def read_info(self, orphe):
@@ -270,22 +373,14 @@ class Hub:
     async def attach(self, address, orphe):
         info = await self.read_info(orphe)
         label = unit_label(address)
+        self.infos[address] = info
         STORE.register(address, label, unit_number(address), info,
                        orphe.client.mtu_size)
         STORE.set_connected(address, True)
 
-        # SensorValuesData fires these once per sample; the v3 format packs four
-        # samples per BLE packet and calls them four times, so counting samples
-        # there would report 4x the real rate.
-        orphe.set_got_converted_acc_callback(
-            lambda acc: STORE.set_acc(address, acc.x, acc.y, acc.z))
-        orphe.set_got_converted_gyro_callback(
-            lambda gyro: STORE.set_gyro(address, gyro.x, gyro.y, gyro.z))
-        orphe.set_got_quat_callback(
-            lambda quat: STORE.set_quat(address, quat.w, quat.x, quat.y, quat.z))
-        orphe.set_lost_data_callback(lambda prev, cur: STORE.note_loss(address))
-        orphe.set_on_disconnect_callback(
-            lambda: STORE.set_connected(address, False))
+        # One bus dispatch per data type instead of one callback attribute per
+        # consumer (see wire_unit).
+        wire_unit(orphe, address, info)
 
         if self.args.led:
             await orphe.set_led_brightness(255)
@@ -298,46 +393,18 @@ class Hub:
               f"battery={BATTERY_TEXT.get(info.battery, info.battery)} "
               f"acc=±{acc_g}g gyro=±{gyro_dps}°/s")
 
-    async def try_connect(self):
-        """One reconnect pass. Returns True if anything new came up."""
-        budget = self.args.expected - len(self.orphes)
-        if budget <= 0:
-            return False
-        missing = {}
-        for addr, meta in self.candidates.items():
-            if addr in self.orphes:
-                continue
-            missing[addr] = meta
-            if len(missing) >= budget:
-                break
-        if not missing:
-            return False
-
-        print(f"Connecting {len(missing)} unit(s) ...")
-        results = await asyncio.gather(
-            *(connect_one(addr, meta.get("device")) for addr, meta in missing.items()))
-
-        got = False
-        for addr, (orphe, err) in zip(missing, results):
-            if orphe is None:
-                print(f"  x {unit_label(addr)} {addr}: {err}")
-                STORE.set_connected(addr, False)
-                continue
-            try:
-                await self.attach(addr, orphe)
-                self.orphes[addr] = orphe
-                got = True
-            except Exception as exc:
-                print(f"  x {unit_label(addr)}: setup failed "
-                      f"{type(exc).__name__}: {exc}")
-                try:
-                    await orphe.disconnect()
-                except Exception:
-                    pass
-        return got
-
     async def connect_address(self, addr):
         """Attach one specific unit, regardless of how many are already up."""
+        if addr in self.connecting:
+            # the background manager is already on it; do not open a second link
+            return False, "connect already in progress"
+        self.connecting.add(addr)
+        try:
+            return await self._connect_address(addr)
+        finally:
+            self.connecting.discard(addr)
+
+    async def _connect_address(self, addr):
         meta = self.candidates.get(addr, {})
         orphe, err = await connect_one(addr, meta.get("device"))
         if orphe is None:
@@ -355,21 +422,19 @@ class Hub:
         return True, None
 
     async def reconnect(self, addr):
-        """Drop a unit (if attached) and connect it again from scratch."""
+        """Drop a unit and connect it again from scratch (the card's button)."""
         label = unit_label(addr)
         print(f"  reconnect requested for {label}")
         orphe = self.orphes.pop(addr, None)
         if orphe is not None:
-            try:
-                await orphe.stop_sensor_values_notification()
-            except Exception:
-                pass
-            try:
-                await orphe.disconnect()
-            except Exception:
-                pass
-        STORE.set_connected(addr, False)
+            await self.release_unit(addr, orphe)
+        # an explicit request clears the backoff: the user is standing there
+        self.retry.pop(addr, None)
+        self._last_scan = 0.0
+        STORE.set_retry(addr, 0, None, None)
         ok, err = await self.connect_address(addr)
+        if not ok:
+            self._backoff(addr, str(err), 1)
         return {"target": label, "ok": ok, "error": err}
 
     def _camera_streaming(self):
@@ -378,44 +443,134 @@ class Hub:
         # the scan keeps the measurement below the threshold forever.
         return CAMERA is not None and CAMERA.ok
 
+    async def release_unit(self, address, orphe):
+        """Hand the BLE link back to the operating system.
+
+        This is the whole point of the rewrite below. Dropping the Python object
+        is NOT enough: CoreBluetooth keeps the connection, the shoe stops
+        advertising, and from then on every scan comes back empty - which looks
+        exactly like a dead unit ('unit_2 never connects again'). stop_notify +
+        disconnect + release is the only sequence that gives the link back.
+        """
+        try:
+            if orphe.client is not None and orphe.is_connected():
+                await asyncio.wait_for(orphe.stop_sensor_values_notification(), timeout=5)
+        except Exception:
+            pass
+        try:
+            await asyncio.wait_for(orphe.disconnect(), timeout=5)
+        except Exception:
+            pass
+        await release(orphe)
+        STORE.set_connected(address, False)
+
+    def _backoff(self, address, error, attempts=1):
+        delay = BACKOFF_SEC[min(max(attempts, 1) - 1, len(BACKOFF_SEC) - 1)]
+        self.retry[address] = {"attempts": attempts,
+                               "next": time.monotonic() + delay,
+                               "error": error}
+        STORE.set_retry(address, attempts, error, delay)
+        return delay
+
+    async def connect_and_attach(self, address):
+        """One connect attempt with the unit's own backoff state."""
+        if address in self.connecting:
+            return False          # the button (or a drop) already owns this unit
+        self.connecting.add(address)
+        try:
+            return await self._connect_and_attach(address)
+        finally:
+            self.connecting.discard(address)
+
+    async def _connect_and_attach(self, address):
+        state = self.retry.get(address) or {"attempts": 0, "next": 0.0, "error": None}
+        self.retry[address] = state
+        attempt = state["attempts"] + 1
+        meta = self.candidates.get(address, {})
+        # The first attempts reuse the BLEDevice from the last scan; a stale one
+        # fails silently, so after that force a fresh scan (device=None).
+        device = meta.get("device") if attempt <= 2 else None
+        orphe, err = await connect_one(address, device)
+        if orphe is None:
+            delay = self._backoff(address, str(err), attempt)
+            print(f"  x {unit_label(address)}: {err} (retry in {delay:.0f}s)")
+            return False
+        try:
+            await self.attach(address, orphe)
+        except Exception as exc:
+            await self.release_unit(address, orphe)
+            delay = self._backoff(address, f"setup: {type(exc).__name__}: {exc}", attempt)
+            print(f"  x {unit_label(address)}: setup failed "
+                  f"{type(exc).__name__}: {exc} (retry in {delay:.0f}s)")
+            return False
+        self.orphes[address] = orphe
+        self.retry[address] = {"attempts": 0, "next": 0.0, "error": None}
+        STORE.set_retry(address, 0, None, None)
+        if attempt > 1:
+            print(f"  + {unit_label(address)} back after {attempt} attempt(s)")
+        return True
+
     async def scan_more(self):
-        """Look for units that are not in the registry/cache yet."""
+        """Refresh the advertisement list for units that are not up yet."""
         missing = self.args.expected - len(self.orphes)
         if missing <= 0:
             return False
+        now = time.monotonic()
+        if now - self._last_scan < SCAN_MIN_INTERVAL:
+            return False
+        self._last_scan = now
         window = CAMERA_BUSY_SCAN_SEC if self._camera_streaming() else self.args.timeout
+        print(f"  scanning {window:.0f}s for {missing} missing unit(s) ...")
         scanned = await scan_for_devices(missing, window)
         new = {a: m for a, m in scanned.items() if a not in self.candidates}
         if new:
             self.candidates.update(new)
         # refresh the cached BLEDevice objects of units we already know about
-        for addr, meta in scanned.items():
-            if addr in self.candidates:
-                self.candidates[addr].update(meta)
+        for address, meta in scanned.items():
+            if address in self.candidates:
+                self.candidates[address].update(meta)
+        if not scanned:
+            print("  nothing advertising (press the button on the unit to wake it)")
         return bool(new)
 
     async def run(self):
+        """Keep both units up.
+
+        Every fix here exists because of a real failure mode:
+
+        * a unit that drops must have its link released, or the OS keeps it and
+          the shoe stops advertising for good (see `release_unit`);
+        * retries are per unit with backoff, so one sleeping shoe cannot starve
+          the other one's attempts or keep the radio busy forever;
+        * scanning is rate limited and disabled during a take, because an active
+          scan costs the camera about half its frame rate.
+        """
         while True:
-            # drop units that disconnected underneath us
-            for addr in [a for a, o in self.orphes.items() if not o.is_connected()]:
-                print(f"  ! {unit_label(addr)} dropped")
-                STORE.set_connected(addr, False)
-                self.orphes.pop(addr, None)
+            # 1) teardown first: give the link back before anything tries to use it
+            for address in [a for a, o in self.orphes.items() if not o.is_connected()]:
+                orphe = self.orphes.pop(address)
+                print(f"  ! {unit_label(address)} dropped - releasing the link")
+                await self.release_unit(address, orphe)
+                self._backoff(address, "link dropped", 1)
 
-            if len(self.orphes) < self.args.expected:
-                progressed = await self.try_connect()
-                if not progressed:
-                    await self.scan_more()
-                if len(self.orphes) < self.args.expected:
-                    delay = (CAMERA_BUSY_RETRY_SEC if self._camera_streaming()
-                             else RETRY_SEC)
-                    print(f"  {len(self.orphes)}/{self.args.expected} connected "
-                          f"- retrying every {delay:.0f}s "
-                          f"(press the button on the unit)")
-                    await asyncio.sleep(delay)
+            # 2) connect whatever is due, one unit at a time
+            now = time.monotonic()
+            tried = False
+            for address in list(self.candidates):
+                if address in self.orphes or len(self.orphes) >= self.args.expected:
                     continue
+                state = self.retry.get(address)
+                if state and now < state["next"]:
+                    continue
+                tried = True
+                await self.connect_and_attach(address)
 
-            await asyncio.sleep(1.0)
+            # 3) nothing connected and nothing was tried: refresh advertisements
+            missing = self.args.expected - len(self.orphes)
+            if missing > 0 and not recording() and (not tried or not self.orphes):
+                await self.scan_more()
+
+            await asyncio.sleep(MONITOR_SEC)
 
     async def shutdown(self):
         for addr, orphe in list(self.orphes.items()):
@@ -496,6 +651,156 @@ CAMERA = None
 
 
 # --------------------------------------------------------------------------- #
+# recording
+# --------------------------------------------------------------------------- #
+async def sync_marker(rec, blinks=3, period=0.35):
+    """Blink every LED together and remember when it happened.
+
+    This is the only hardware-level proof that the IMU clock fit and the camera
+    clock fit describe the same instant: the flashes are visible in the video
+    and their host times are in `sync/markers.json`.
+    """
+    orphes = list(HUB.orphes.values()) if HUB is not None else []
+    for orphe in orphes:
+        try:
+            await orphe.set_led_brightness(255)
+        except Exception:
+            pass
+    for _ in range(blinks):
+        for orphe in orphes:
+            try:
+                await orphe.set_led(1, 0)
+            except Exception:
+                pass
+        rec.add_marker("on", rec.elapsed_s() * 1000.0)
+        await asyncio.sleep(period)
+        for orphe in orphes:
+            try:
+                await orphe.set_led(0, 0)
+            except Exception:
+                pass
+        rec.add_marker("off", rec.elapsed_s() * 1000.0)
+        await asyncio.sleep(period)
+
+
+async def start_recording(name="", note="", hz=None):
+    """Open a take. Refuses to start when the data would be unusable."""
+    global RECORDER
+    if recording():
+        return {"ok": False, "error": "already recording"}
+    if HUB is None:
+        return {"ok": False, "error": "server not ready"}
+    if CAMERA is None:
+        return {"ok": False, "error": "camera disabled (--no-camera): a take needs video"}
+    cam = CAMERA.status()
+    if not cam["ok"]:
+        return {"ok": False, "error": f"camera not ready: {cam['error'] or 'no frames'}"}
+    if cam["width"] < 1920 or cam["height"] < 1080:
+        return {"ok": False,
+                "error": f"camera is {cam['width']}x{cam['height']}; a take needs 1920x1080"}
+    # A BLE scan drags the Continuity Camera from 60 to ~32 fps, and it does not
+    # always climb back on its own: recording a 33 fps "60 fps" take is exactly
+    # the kind of silent dataset damage this gate exists for.
+    if cam["fps"] and cam["fps"] < cam["target_fps"] * 0.75:
+        return {"ok": False,
+                "error": f"camera is at {cam['fps']:.0f} fps (target "
+                         f"{cam['target_fps']}): press reconnect on the camera card, "
+                         "wait for 60 fps, then start the take"}
+
+    units = {}
+    for address in HUB.orphes:
+        info = HUB.infos.get(address)
+        if info is not None:
+            units[address] = {"label": unit_label(address),
+                              "number": unit_number(address), "info": info}
+    if not units:
+        return {"ok": False, "error": "no sensor unit has device information yet"}
+
+    warnings = []
+    if EXPECTED_UNITS and len(units) < EXPECTED_UNITS:
+        warnings.append(f"only {len(units)}/{EXPECTED_UNITS} unit(s) connected")
+    if cam["fps"] and cam["fps"] < cam["target_fps"] - 6:
+        warnings.append(f"camera measured {cam['fps']:.0f} fps, target {cam['target_fps']}")
+
+    rec = SessionRecorder(root=RECORD_ROOT, hz=hz or NOMINAL_HZ,
+                          hex_packets=not HUB.args.no_hex,
+                          max_seconds=HUB.args.max_seconds, note=note)
+    rec.warning = "; ".join(warnings) or None
+    try:
+        rec.start(units, camera=CAMERA, name=name)
+    except Exception as exc:
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+    RECORDER = rec
+    print(f"\n  record -> {rec.dir}  ({rec.hz:g} Hz grid, {len(units)} unit(s), "
+          f"hex={'on' if rec.hex_packets else 'off'})")
+    if rec.warning:
+        print(f"  ! {rec.warning}")
+    await sync_marker(rec, blinks=3)   # start markers end up inside the video
+    return {"ok": True, "session": rec.status()}
+
+
+async def stop_recording():
+    global RECORDER
+    rec = RECORDER
+    if rec is None or not rec.recording:
+        return {"ok": False, "error": "not recording"}
+    await sync_marker(rec, blinks=1)   # end marker: measures clock drift over the take
+    status = rec.stop()
+    print(f"  record stopped: {status['dir']}")
+    for unit in status["units"]:
+        print(f"    {unit['label']}: {unit['samples']} samples "
+              f"({unit['measured_hz']} Hz), grid {unit['grid_rows']}/{unit['grid_expected']} "
+              f"rows, loss events {unit['packet_loss_events']}")
+    video = status.get("video") or {}
+    if video:
+        print(f"    video: {video.get('frames')} frames "
+              f"{video.get('width')}x{video.get('height')} "
+              f"{video.get('measured_fps')} fps, {video.get('bytes', 0) / 1e6:.0f} MB, "
+              f"duration {video.get('verified_duration_s')} s")
+        if video.get("error"):
+            print(f"    ! video: {video['error']}")
+    return {"ok": True, "session": status}
+
+
+def record_status():
+    return RECORDER.status() if RECORDER is not None else None
+
+
+def full_snapshot():
+    """What the page gets: sensor state plus the take in progress."""
+    snap = STORE.snapshot()
+    snap["record"] = record_status()
+    return snap
+
+
+def parse_query(path):
+    query = path.split("?", 1)[1] if "?" in path else ""
+    out = {}
+    for part in query.split("&"):
+        if not part:
+            continue
+        key, _, value = part.partition("=")
+        out[unquote(key)] = unquote(value)
+    return out
+
+
+async def record_task():
+    """Flush the open CSVs once a second and honour --max-seconds."""
+    while True:
+        await asyncio.sleep(1.0)
+        rec = RECORDER
+        if rec is None or not rec.recording:
+            continue
+        try:
+            rec.flush()
+        except Exception:
+            pass
+        if rec.overrun():
+            print("  record: --max-seconds reached, stopping the take")
+            await stop_recording()
+
+
+# --------------------------------------------------------------------------- #
 # HTTP side
 # --------------------------------------------------------------------------- #
 class Handler(BaseHTTPRequestHandler):
@@ -505,15 +810,16 @@ class Handler(BaseHTTPRequestHandler):
         if args and str(args[0]).startswith(("4", "5")):
             sys.stderr.write("http: " + fmt % args + "\n")
 
-    def send_page(self, path):
+    def send_page(self, path, plain=False):
         try:
             body = path.read_bytes()
         except OSError as exc:
             self.send_error(500, f"cannot read {path.name}: {exc}")
             return
+        ctype = "text/plain; charset=utf-8" if plain else "text/html; charset=utf-8"
         try:
             self.send_response(200)
-            self.send_header("Content-Type", "text/html; charset=utf-8")
+            self.send_header("Content-Type", ctype)
             self.send_header("Content-Length", str(len(body)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
@@ -527,6 +833,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_page(PAGE_PATH)
         elif path in ("/notes", "/notes.html"):
             self.send_page(NOTES_PATH)
+        elif path in ("/columns", "/columns.html", "/CSV_COLUMNS.md"):
+            self.send_page(COLUMNS_PATH, plain=True)
         elif path == "/config":
             body = json.dumps({
                 "nominal_hz": NOMINAL_HZ,
@@ -546,11 +854,17 @@ class Handler(BaseHTTPRequestHandler):
             self.send_frame()
         elif path == "/reconnect":
             self.handle_reconnect()
+        elif path == "/record/start":
+            self.handle_record("start")
+        elif path == "/record/stop":
+            self.handle_record("stop")
+        elif path in ("/record", "/record/status"):
+            self.handle_record("status")
         elif path == "/camera":
             self.send_json(CAMERA.status() if CAMERA else {"ok": False,
                                                            "error": "camera disabled"})
         elif path == "/snapshot":
-            body = json.dumps(STORE.snapshot()).encode()
+            body = json.dumps(full_snapshot()).encode()
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
             self.send_header("Content-Length", str(len(body)))
@@ -618,6 +932,32 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
         except (BrokenPipeError, ConnectionResetError):
             pass  # the browser closed the tab mid-request; not our problem
+
+    def handle_record(self, action):
+        """start | stop | status, driven by the two buttons on the page."""
+        if action == "status":
+            self.send_json(record_status() or {"recording": False})
+            return
+        if LOOP is None:
+            self.send_json({"ok": False, "error": "server not ready"})
+            return
+        params = parse_query(self.path)
+        if action == "start":
+            hz = None
+            if params.get("hz"):
+                try:
+                    hz = float(params["hz"])
+                except ValueError:
+                    hz = None
+            coro = start_recording(params.get("name", ""),
+                                   params.get("note", ""), hz)
+        else:
+            coro = stop_recording()
+        future = asyncio.run_coroutine_threadsafe(coro, LOOP)
+        try:
+            self.send_json(future.result(timeout=45))
+        except Exception as exc:
+            self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
 
     def send_frame(self):
         if CAMERA is None:
@@ -689,7 +1029,7 @@ class Handler(BaseHTTPRequestHandler):
                 v = STORE.version()
                 now = time.monotonic()
                 if v != last_v and now - last_t >= PUSH_MIN_INTERVAL:
-                    payload = json.dumps(STORE.snapshot()).encode()
+                    payload = json.dumps(full_snapshot()).encode()
                     self.wfile.write(b"data: " + payload + b"\n\n")
                     self.wfile.flush()
                     last_v, last_t = v, now
@@ -721,9 +1061,10 @@ def start_server(port):
 # entry point
 # --------------------------------------------------------------------------- #
 async def run(args):
-    global NOMINAL_HZ, EXPECTED_UNITS, LOOP, HUB
+    global NOMINAL_HZ, EXPECTED_UNITS, LOOP, HUB, RECORD_ROOT
     NOMINAL_HZ = args.hz
     EXPECTED_UNITS = args.expected
+    RECORD_ROOT = Path(args.out).expanduser()
 
     for page in (PAGE_PATH, NOTES_PATH):
         if not page.exists():
@@ -733,7 +1074,8 @@ async def run(args):
     httpd = start_server(args.port)
     url = f"http://127.0.0.1:{args.port}/"
     print(f"Serving {url}  (page: {PAGE_PATH.name}, nominal {args.hz} Hz)")
-    print(f"Expecting {args.expected} unit(s); Ctrl+C to stop.\n")
+    print(f"Expecting {args.expected} unit(s); takes land in {RECORD_ROOT}")
+    print("Ctrl+C to stop.\n")
     if not args.no_browser:
         threading.Timer(0.4, lambda: webbrowser.open(url)).start()
 
@@ -748,7 +1090,8 @@ async def run(args):
                               capture_height=args.camera_capture_height,
                               fps=args.camera_fps,
                               preview_fps=args.camera_preview_fps,
-                              allow_fallback=args.camera_fallback)
+                              allow_fallback=args.camera_fallback,
+                              video_bitrate=int(args.video_bitrate * 1e6))
         CAMERA.start()
 
     # Give the camera the radio first. Measured: whichever side grabs it first
@@ -768,6 +1111,7 @@ async def run(args):
         asyncio.create_task(sample_rate_task(hub)),
         asyncio.create_task(rssi_task(hub)),
         asyncio.create_task(device_info_task(hub)),
+        asyncio.create_task(record_task()),
     ]
 
     # Cooperative shutdown: Ctrl+C sets an event instead of cancelling this
@@ -789,6 +1133,12 @@ async def run(args):
         await asyncio.gather(*tasks, return_exceptions=True)
         print("\nShutting down ...")
         SERVER_STOPPING.set()
+        if recording():
+            # close the take before the links go away, so the end marker is real
+            try:
+                await stop_recording()
+            except Exception as exc:
+                print(f"  ! could not close the take cleanly: {exc}")
         if CAMERA is not None:
             CAMERA.stop()
         await hub.shutdown()
@@ -827,6 +1177,15 @@ def parse_args(argv=None):
                              f"(default: {CAMERA_MAX_WIDTH}); lower = less CPU")
     parser.add_argument("--camera-quality", type=int, default=CAMERA_JPEG_QUALITY,
                         help=f"JPEG quality of the preview (default: {CAMERA_JPEG_QUALITY})")
+    parser.add_argument("--out", default=str(SESSION_ROOT),
+                        help=f"where takes are written (default: {SESSION_ROOT})")
+    parser.add_argument("--max-seconds", type=float, default=0.0,
+                        help="safety stop for a take in seconds; 0 = no limit (default: 0)")
+    parser.add_argument("--no-hex", action="store_true",
+                        help="skip packets/*.csv (the raw BLE payloads kept for auditing)")
+    parser.add_argument("--video-bitrate", type=float, default=VIDEO_BITRATE_MBPS,
+                        help="recorded video bitrate in Mbit/s "
+                             f"(default: {VIDEO_BITRATE_MBPS})")
     parser.add_argument("--camera-fallback", action="store_true",
                         help="allow another camera when the requested one is "
                              "missing (default: refuse - better to show nothing "
