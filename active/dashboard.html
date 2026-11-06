@@ -377,9 +377,11 @@ function pollCamera() {
       document.getElementById('cam-title').textContent =
         `${c.device || 'camera'} · ${c.width}x${c.height} capture · `
         + `${c.out_width}px preview${reopens}`;
-      document.getElementById('cam-fps').textContent = `${c.fps.toFixed(1)} fps`;
+      document.getElementById('cam-fps').textContent =
+        `${c.fps.toFixed(1)} fps capture`;
       document.getElementById('cam-res').textContent = `${c.width}x${c.height}`;
-      document.getElementById('cam-measured').textContent = c.fps.toFixed(1);
+      document.getElementById('cam-measured').textContent =
+        `${c.fps.toFixed(1)} / ${c.target_fps} (preview ${c.preview_fps})`;
       document.getElementById('cam-count').textContent = c.frames;
       const hz = nominalHz();
       document.getElementById('cam-nominal').textContent = hz;

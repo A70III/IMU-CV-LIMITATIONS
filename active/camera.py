@@ -21,10 +21,23 @@ What this gives instead
 * a watchdog: if frames stop arriving the session is torn down and reopened, so
   a camera that disappears and comes back recovers without restarting anything.
 
-Measured on this Mac (2026-11):
-    iPhone 13 'L {II} S Camera' (Continuity): 1920x1080, delivers ~30 fps even
-    though the format advertises 60 and activeVideoMinFrameDuration reads 1/60.
-    Built-in FaceTime HD: 1280x720 @ 30 fps.
+Getting 60 fps out of the Continuity Camera
+-------------------------------------------
+The order of calls decides it. Measured on this Mac (2026-11), iPhone 13 over
+USB, three runs each:
+
+    setActiveFormat + frame durations BEFORE startRunning()  -> 30.0 fps (33.33 ms)
+    the same AFTER startRunning()                            -> 60.0-60.5 fps (16.66 ms)
+
+That single difference is what made every earlier attempt look like the phone
+was capped at 30 fps. The session format is applied after the session starts
+running, so configuring the device first gets overwritten and the device settles
+on 30. After the switch, give it ~0.5 s before trusting the rate: the first
+frames still arrive at 30 while it renegotiates (measured 46 fps if you measure
+immediately).
+
+So: 1920x1080 @ 60 fps and 1280x720 @ 60 fps both work. 640x480@60 does not
+(24.8 fps measured). The built-in FaceTime HD camera is 30 fps max.
 """
 
 import threading
@@ -39,7 +52,9 @@ import objc
 
 FRAME_WATCHDOG_SEC = 3.0     # no frames for this long -> reopen the device
 OPEN_TIMEOUT_SEC = 8.0       # no first frame after opening -> report an error
-TARGET_FPS = 30
+TARGET_FPS = 60              # what we ask the device for
+PREVIEW_FPS = 30             # what we bother to JPEG-encode for the browser
+FORMAT_SETTLE_SEC = 0.5      # the device needs a moment after the format switch
 
 
 class _Sink(NSObject):
@@ -63,12 +78,15 @@ class CameraSource:
     """Keeps the newest JPEG of a camera; browser clients share one encode."""
 
     def __init__(self, name_hint="iPhone", max_width=960, quality=70,
-                 capture_width=1280, fps=TARGET_FPS):
+                 capture_width=1920, capture_height=1080, fps=TARGET_FPS,
+                 preview_fps=PREVIEW_FPS):
         self.name_hint = name_hint
         self.max_width = max_width
         self.quality = quality
         self.capture_width = capture_width
+        self.capture_height = capture_height
         self.fps_target = fps
+        self.preview_fps = preview_fps
 
         self.ok = False
         self.error = None
@@ -77,6 +95,7 @@ class CameraSource:
         self.height = 0
         self.fps = 0.0
         self.frames = 0
+        self.encoded = 0
         self.reopens = 0
         self.last_pts = None
 
@@ -86,6 +105,7 @@ class CameraSource:
         self._wakeup = threading.Condition(self._lock)
         self._stop = threading.Event()
         self._last_frame_at = 0.0
+        self._last_encode = 0.0
         self._thread = None
 
         # AVFoundation state (only touched by the worker thread)
@@ -119,7 +139,10 @@ class CameraSource:
             "height": self.height,
             "out_width": out_w,
             "fps": round(fps, 1),
+            "target_fps": self.fps_target,
+            "preview_fps": self.preview_fps,
             "frames": frames,
+            "encoded": self.encoded,
             "reopens": self.reopens,
             "last_pts": self.last_pts,
             "seq": seq,
@@ -182,13 +205,19 @@ class CameraSource:
         return devices[0] if devices else None
 
     def _pick_format(self, dev):
-        """Largest format no wider than capture_width that can do TARGET_FPS."""
+        """Largest format within capture_width x capture_height at fps_target.
+
+        The height bound matters: the iPhone also offers 1920x1440@60, which wins
+        a width-only comparison and is 33% more pixels to push for no benefit.
+        """
         best, best_key = None, None
         for fmt in dev.formats():
             dims = AVF.CMVideoFormatDescriptionGetDimensions(fmt.formatDescription())
             ranges = fmt.videoSupportedFrameRateRanges()
             max_fps = max((float(r.maxFrameRate()) for r in ranges), default=0.0)
-            if max_fps < min(TARGET_FPS, 24) or dims.width > self.capture_width:
+            if max_fps < self.fps_target - 0.5:
+                continue
+            if dims.width > self.capture_width or dims.height > self.capture_height:
                 continue
             key = (dims.width, dims.height)
             if best_key is None or key > best_key:
@@ -204,13 +233,8 @@ class CameraSource:
 
         session = AVF.AVCaptureSession.alloc().init()
         session.beginConfiguration()
-        # the session preset decides the format, not the device alone: with the
-        # default (High) the iPhone comes back up at 1920x1080 even though a
-        # 1280x720 format was set, which costs CPU for a 960 px preview.
-        preset = (AVF.AVCaptureSessionPreset1280x720 if self.capture_width <= 1280
-                  else AVF.AVCaptureSessionPresetHigh)
-        if session.canSetSessionPreset_(preset):
-            session.setSessionPreset_(preset)
+        # No session preset on purpose: the format is taken over explicitly after
+        # startRunning() (see below), which is what unlocks 60 fps.
         inp = AVF.AVCaptureDeviceInput.deviceInputWithDevice_error_(dev, None)
         if isinstance(inp, tuple):
             inp = inp[0]
@@ -235,21 +259,12 @@ class CameraSource:
             return False
         session.addOutput_(out)
 
-        # The session preset owns the format; pin the rate on the device.
-        try:
-            dev.lockForConfiguration_(None)
-            dev.setActiveVideoMinFrameDuration_(CMTimeMake(1, self.fps_target))
-            dev.setActiveVideoMaxFrameDuration_(CMTimeMake(1, self.fps_target))
-            dev.unlockForConfiguration()
-        except Exception:
-            pass  # not every camera accepts a manual frame duration
-
         session.commitConfiguration()
         session.startRunning()
 
-        # Now that the session runs, take the format over explicitly. Doing this
-        # before startRunning() loses to the preset (the device came back at
-        # 1920x1080); done afterwards the 720p format sticks.
+        # THE important part: the format is applied *after* startRunning(). Done
+        # before, the session overwrites it and the device settles at 30 fps
+        # (measured 30.0 vs 60.5 fps - see the module docstring).
         want = self._pick_format(dev)
         if want is not None:
             try:
@@ -258,6 +273,7 @@ class CameraSource:
                 dev.setActiveVideoMinFrameDuration_(CMTimeMake(1, self.fps_target))
                 dev.setActiveVideoMaxFrameDuration_(CMTimeMake(1, self.fps_target))
                 dev.unlockForConfiguration()
+                time.sleep(FORMAT_SETTLE_SEC)   # it renegotiates for a moment
             except Exception:
                 pass
 
@@ -269,6 +285,7 @@ class CameraSource:
         self.width, self.height = int(dims.width), int(dims.height)
         with self._lock:
             self.frames = 0
+            self.encoded = 0
             self.fps = 0.0
         self._last_frame_at = time.monotonic()
         self.ok = True
@@ -323,8 +340,17 @@ class CameraSource:
         self.last_pts = pts
         if self.width != w or self.height != h:
             self.width, self.height = w, h
+
         with self._lock:
             self.frames += 1
+        # at 60 fps a 1080p BGRA frame plus a JPEG encode per frame would eat the
+        # machine; the browser preview only needs preview_fps
+        now = time.monotonic()
+        if now - self._last_encode < 1.0 / max(self.preview_fps, 1):
+            return
+        self._last_encode = now
+        with self._lock:
+            self.encoded += 1
             self._latest = blob
             self._seq += 1
             self._wakeup.notify_all()

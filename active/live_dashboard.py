@@ -72,6 +72,11 @@ CAMERA_JPEG_QUALITY = 70
 DEFAULT_NOMINAL_HZ = 200
 PAGE_PATH = ACTIVE_DIR / "dashboard.html"
 RETRY_SEC = 4.0            # how often the manager retries a missing unit
+# BLE scanning and the Continuity Camera share the radio: measured, an active
+# scan drags the iPhone from 60 fps down to ~32 fps. While the camera is live we
+# therefore scan less often and for shorter windows.
+CAMERA_BUSY_SCAN_SEC = 5.0
+CAMERA_BUSY_RETRY_SEC = 15.0
 STALE_SEC = 1.5            # UI marks a unit stale after this long without samples
 PUSH_MIN_INTERVAL = 0.03   # cap SSE pushes at ~33 Hz
 RSSI_INTERVAL = 2.0        # linked RSSI refresh
@@ -330,12 +335,16 @@ class Hub:
                     pass
         return got
 
+    def _camera_streaming(self):
+        return CAMERA is not None and CAMERA.ok and CAMERA.fps >= 40.0
+
     async def scan_more(self):
         """Look for units that are not in the registry/cache yet."""
         missing = self.args.expected - len(self.orphes)
         if missing <= 0:
             return False
-        scanned = await scan_for_devices(missing, self.args.timeout)
+        window = CAMERA_BUSY_SCAN_SEC if self._camera_streaming() else self.args.timeout
+        scanned = await scan_for_devices(missing, window)
         new = {a: m for a, m in scanned.items() if a not in self.candidates}
         if new:
             self.candidates.update(new)
@@ -358,10 +367,12 @@ class Hub:
                 if not progressed:
                     await self.scan_more()
                 if len(self.orphes) < self.args.expected:
+                    delay = (CAMERA_BUSY_RETRY_SEC if self._camera_streaming()
+                             else RETRY_SEC)
                     print(f"  {len(self.orphes)}/{self.args.expected} connected "
-                          f"- retrying every {RETRY_SEC:.0f}s "
+                          f"- retrying every {delay:.0f}s "
                           f"(press the button on the unit)")
-                    await asyncio.sleep(RETRY_SEC)
+                    await asyncio.sleep(delay)
                     continue
 
             await asyncio.sleep(1.0)
@@ -631,7 +642,10 @@ async def run(args):
         CAMERA = CameraSource(name_hint=args.camera_name,
                               max_width=args.camera_width,
                               quality=args.camera_quality,
-                              capture_width=args.camera_capture_width)
+                              capture_width=args.camera_capture_width,
+                              capture_height=args.camera_capture_height,
+                              fps=args.camera_fps,
+                              preview_fps=args.camera_preview_fps)
         CAMERA.start()
 
     hub = Hub(args)
@@ -684,9 +698,16 @@ def parse_args(argv=None):
                         help="name or model id of the camera to preview; "
                              f"(default: {DEFAULT_CAMERA_NAME!r}, falls back to "
                              f"the first available camera)")
-    parser.add_argument("--camera-capture-width", type=int, default=1280,
-                        help="capture format width; 1280 is much cheaper than "
-                             "1080p for a preview (default: 1280)")
+    parser.add_argument("--camera-capture-width", type=int, default=1920,
+                        help="max capture format width (default: 1920)")
+    parser.add_argument("--camera-capture-height", type=int, default=1080,
+                        help="max capture format height (default: 1080)")
+    parser.add_argument("--camera-fps", type=int, default=60,
+                        help="frame rate to ask the camera for; the iPhone can do "
+                             "1080p60 (default: 60)")
+    parser.add_argument("--camera-preview-fps", type=int, default=30,
+                        help="JPEG-encode rate for the browser preview, which is "
+                             "cheaper than the capture rate (default: 30)")
     parser.add_argument("--camera-width", type=int, default=CAMERA_MAX_WIDTH,
                         help="downscale the preview to this width "
                              f"(default: {CAMERA_MAX_WIDTH}); lower = less CPU")

@@ -384,28 +384,66 @@ $ AVFoundation เผย format ของ iPhone
     1920x1080@1-60 , 1920x1440@1-60 , 1280x720@1-60 , 640x480@1-60
 ```
 
-### ผลวัดจริง — ตัวเลขไม่ตรงกับที่ format โฆษณา
+### ✅ แก้ได้แล้ว: 1080p60 ทำได้ — อยู่ที่ "ลำดับการเรียก"
 
-| วิธี | ได้จริง |
+รอบแรกผมสรุปผิดว่า Continuity Camera ถูกจำกัดที่ 30 fps เพราะสั่ง format **ก่อน** `startRunning()`
+ลองใหม่แบบ sweep ทุก combination พบว่า **ลำดับการเรียกคือทั้งหมด**:
+
+| การเรียก | ผลที่ได้ |
 |---|---|
-| `cv2.VideoCapture(0)` + `CAP_PROP_FPS=60` | **30.3 fps** (OpenCV ไม่ยอมเปลี่ยน format, ยังรายงาน 1920x1080@30) |
-| AVFoundation: `setActiveFormat` 1080p60 + `setActiveVideoMin/MaxFrameDuration(1/60)` | **21.7 fps** (PTS deltas 33.33 ms, มี 16.67 ms แทรก) |
-| AVFoundation ไม่ set preset (default High) + format 1080p60 | **30.7 fps**, interval median 33.33 ms |
+| `setActiveFormat` + frame durations **ก่อน** `startRunning()` | **30.0 fps** (median 33.33 ms) |
+| `setActiveFormat` + frame durations **หลัง** `startRunning()` | **60.0–60.5 fps** (median 16.66 ms) — ซ้ำ 3 รอบ ได้ 60 หมด |
 
-`activeVideoMinFrameDuration` รายงาน `1/60` ตามที่สั่ง แต่ **PTS ของเฟรมจริงห่าง 33.33 ms**
-→ ลิงก์ Continuity Camera ส่งมา 30 fps (iPhone ไม่ได้ต่อสาย USB ตอนวัด — เป็น Wi-Fi)
+ทดสอบซ้ำแบบแยกตัวแปร:
+
+| config | ผล |
+|---|---|
+| 1080p60 หลัง start (run 1/2/3) | 60.5 / 60.5 / 60.0 fps |
+| 1080p60 หลัง start + `AlwaysDiscardsLateVideoFrames=True` | 60.5 fps (ไม่มีผล) |
+| 1080p60 หลัง start แต่ **วัดทันที** (settle 0) | 46.0 fps → ต้องรอ ~0.5 วิ ให้ renegotiate |
+| 720p60 หลัง start | 60.5 fps |
+| 480p60 หลัง start | 24.8 fps (ทำไม่ได้) |
+| 1080p หลัง start แต่ขอ 30 fps | ดันได้ 60 fps อยู่ดี (format เป็นตัวกำหนด) |
+
+สคริปต์ `active/camera.py` จึง:
+- **ไม่ตั้ง session preset** แล้วสั่ง `setActiveFormat` + `setActiveVideoMin/MaxFrameDuration` **หลัง** `startRunning()`
+  แล้วรอ `FORMAT_SETTLE_SEC = 0.5` ก่อนเชื่อค่าที่วัดได้
+- ต้องจำกัด **ความสูง** ของ format ด้วย ไม่งั้น 1920x1440@60 จะชนะการเลือก (พิกเซลมากกว่า 33% โดยไม่ได้อะไร)
+
+### ⚠️ กับดักที่ 2: การสแกน BLE ทำ 60 fps ตกเหลือ ~32
+
+วัดจริง: ระหว่างที่โปรเซสอื่นสแกน BLE อยู่ (`BleakScanner.discover` วนซ้ำ)
+
+```
+camera.py เดี่ยว ๆ                     : 59.8–60.5 fps
+camera.py + BLE scan (อีกโปรเซส)      : 32.3–33.2 fps   ← ตกครึ่ง
+```
+
+Continuity Camera ใช้วิทยุเดียวกับ BLE → พอสแกนถี่ ๆ เฟรมร่วง
+dashboard จึง **ลดการสแกนอัตโนมัติเมื่อกล้องสตรีมอยู่**: หน้าต่างสแกน 5 วิ (จาก 20) และเว้น 15 วิ (จาก 4)
+ผลคือได้ **60.3 fps ในหน้าเว็บจริง** เมื่อไม่มีเครื่องเซนเซอร์ขาด
+
+### CPU (วัดจริง, preview 960 px @ 30 fps encode)
+
+| capture | fps | CPU (1 core) |
+|---|---|---|
+| 1920x1080 | 60.3 | **85%** |
+| 1280x720 | 60.4 | **50%** |
+
+→ อยากได้ภาพ full HD 60 ใช้ `--camera-capture-width 1920` (default)
+อยากประหยัด CPU ใช้ `--camera-capture-width 1280 --camera-capture-height 720` (ยังได้ 60 fps)
 
 ### สรุปทางเลือกสำหรับงาน IMU + CV
 
 | ทาง | fps | ต้องทำอะไร | sync |
 |---|---|---|---|
-| **A. อัดในเครื่อง iPhone** (Camera app ตั้ง 1080p60 / 4K60) | **60** | ไม่ต้องเขียนโค้ด | `record_session.py --sync-flash` (LED กระพริบ 3 ครั้ง) + `wall_clock_start` ใน meta.json |
-| **B. Continuity Camera เข้า Mac** | 30 | ต้องเขียนตัว capture (AVFoundation) | ดีที่สุด: กระบวนการเดียว ใช้ `t0` เดียวกัน ไม่ต้อง flash |
+| **A. Continuity Camera เข้า Mac** ✅ | **60 (1080p)** | ทำแล้วใน `active/camera.py` | ดีที่สุด: กระบวนการเดียว ใช้ `t0` เดียวกัน ไม่ต้อง flash |
+| **B. อัดในเครื่อง iPhone** (Camera app 1080p60/4K60) | 60 | ไม่ต้องเขียนโค้ด | `record_session.py --sync-flash` + `wall_clock_start` |
 | C. แอป iOS ของตัวเอง (AVCaptureSession) | 60 | เขียนแอป + Xcode | PTS ต่อเฟรมจากมือถือ |
 | D. iPhone ต่อสาย USB แล้วลอง Continuity ใหม่ | ? | เสียบสายแล้ววัดซ้ำ | ยังไม่ทดสอบ |
 
-**คำแนะนำ:** ถ้าต้อง 60 fps จริง → ทาง A (อัดที่มือถือ) แล้วใช้ LED flash เป็นจุด sync
-ถ้ายอม 30 fps → ทาง B ให้ความแม่นยำสุดเพราะ sensor กับวิดีโออยู่บนนาฬิกาเดียวกัน
+**สรุปใหม่:** 60 fps จาก iPhone เข้า Mac **ทำได้แล้ว** (1080p60) จึงเหลือทางเดียวที่ควรใช้คือ
+Continuity Camera + AVFoundation เพราะได้ทั้ง 60 fps และนาฬิกาเดียวกันกับ IMU
 
 ### สิทธิ์ที่ต้องอนุญาต (macOS TCC)
 
