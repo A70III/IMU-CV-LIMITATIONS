@@ -336,7 +336,10 @@ class Hub:
         return got
 
     def _camera_streaming(self):
-        return CAMERA is not None and CAMERA.ok and CAMERA.fps >= 40.0
+        # Deliberately not keyed on the measured fps: scanning is what pushes the
+        # camera down to ~30, so "only throttle once we see 40+" never triggers -
+        # the scan keeps the measurement below the threshold forever.
+        return CAMERA is not None and CAMERA.ok
 
     async def scan_more(self):
         """Look for units that are not in the registry/cache yet."""
