@@ -74,6 +74,9 @@ limitations that cost real debugging time are in `web/notes.html` (`/notes`).
 
 ## Mounting check (relative angle between the two units)
 
+Design and measurements: **[../docs/ACTIVE.md](../docs/ACTIVE.md)** (how everything
+runs + the relative-angle principles and limits).
+
 The two units straddle a joint (unit_2 proximal / unit_1 distal). `angles.py`
 holds the quaternion math and `relative_check.py` prints the numbers offline —
 convention, noise, joint axis, and the *signed* angle (the only thing that can
