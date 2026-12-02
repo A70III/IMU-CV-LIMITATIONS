@@ -282,6 +282,55 @@
      จะชนะการเลือก (พิกเซลมากกว่า 33% โดยไม่ได้อะไร)</p>
 </section>
 
+<section id="relative">
+  <h2>มุมระหว่าง 2 เครื่อง (mounting check)</h2>
+  <p>แถบ <b>RELATIVE</b> บนหน้านี้คำนวณจาก quaternion ของทั้งสองเครื่องด้วย <code>angles.py</code>
+     (โมดูลเดียวกับ <code>relative_check.py</code> ที่ใช้ตรวจแบบ offline) — ตัวเลขบนจอ
+     กับตัวเลขในรายงานจึงไม่แยกจากกัน</p>
+  <table>
+    <tr><th>ค่า</th><th>ความหมาย</th></tr>
+    <tr><td><code>total</code></td><td>มุมระหว่างสองเครื่อง (0–180°) — ท่าเหยียดตรงควรใกล้ 0
+        ถ้า ~180° คือติดกลับด้าน</td></tr>
+    <tr><td><code>signed</code> + state</td><td>มุม<b>มีเครื่องหมาย</b>รอบแกนข้อต่อ = งอขึ้น/ลง
+        (ขนาดอย่างเดียวแยกไม่ได้ เพราะ +90 กับ −90 เท่ากัน) — จะขึ้นหลังกวาดข้อต่อ ≥ ~15°
+        เพราะ<b>ท่าเฉย ๆ ไม่มีแกนให้คำนวณ</b></td></tr>
+    <tr><td><code>axis</code> / <code>scatter</code></td><td>แกนข้อต่อที่ประมาณได้ + การกระจายของแกน
+        (1–3° = ดี, > 5° = strap บิด/ไม่แน่น)</td></tr>
+    <tr><td><code>gravity</code></td><td>มุมระหว่าง gravity ของสองเครื่อง — ไม่ drift
+        (ต่างจาก quaternion) ใช้เป็นตัวเทียบว่าเลข quat เชื่อได้หรือเปล่า</td></tr>
+    <tr><td><code>drift</code></td><td>total เปลี่ยนไปเท่าไรตั้งแต่ตั้งศูนย์/เริ่ม — ตัวชี้ว่า yaw
+        ของสองเครื่องลอยแยกกัน</td></tr>
+    <tr><td><code>quat↔acc</code></td><td>ส่วนต่างระหว่าง gravity ที่ได้จาก quat กับที่วัดได้จริง
+        — ถ้าเกิน ~20° แปลว่า convention ของ quat ไม่ตรง (ค่าปกติ < 5°)</td></tr>
+  </table>
+  <h3>Yaw drift: ทำไมตัวเลขไต่ขึ้นเองตอนไม่ขยับ</h3>
+  <p>fusion ของตัวเครื่องเป็น 6 แกน (acc + gyro ไม่มี magnetometer) ⇒ <b>yaw ไม่มีอะไรมายึด</b>
+     gyro bias ของแต่ละเครื่องจึงถูก integrate เข้า heading ตรง ๆ วัดจริงบนคู่นี้: unit_2 ~0.35 °/s,
+     unit_1 ~0.09 °/s ⇒ relative ไต่ ~<b>0.45 °/s</b> (27° ในหนึ่งนาที) — gravity มองไม่เห็นเพราะ
+     เป็นการหมุนรอบแกนดิ่ง</p>
+  <p>แก้ที่ต้นเหตุ: ประมาณ gyro bias จาก <code>gyro · gravity</code> <b>เฉพาะตอนเครื่องนิ่ง</b>
+     (EMA, τ = 10 วิ) แล้ว integrate เป็นมุม drift สะสม หักออกจาก <code>rel</code> ด้วย
+     <code>angles.undo_yaw_drift()</code> — ช่อง <code>drift</code> บนแถบแสดง drift ที่<b>ประมาณได้</b>
+     (°/s, ก่อนหักออก) พร้อมคำว่า <code>comp</code> เมื่อกำลังชดเชยอยู่</p>
+  <p>ค่าประมาณ bias ทำจาก <b>median</b> ของ <code>gyro · gravity</code> ใน 30 วิล่าสุด
+     เฉพาะตัวอย่างที่ <code>|gyro| &lt; 2 °/s</code> (เกณฑ์หลวมกว่านี้ทำให้<b>การกวาดช้า ๆ
+     ถูกดูดไปเป็น bias</b> แล้วตัวเลขตอนวกกลับจุดตั้งศูนย์จะเพี้ยน)
+     ดูค่าดิบได้ที่ <code>/relative</code>: <code>bias_dps</code>, <code>psi_deg</code>,
+     <code>quiet_samples</code></p>
+  <p>แต่ไม่ฟรี: เหลือ ~0.1 °/s ⇒ <b>tare มีอายุ</b> เกิน ~10 วินาที ค่าจะเพี้ยนเกิน tolerance
+     ของการเช็คติดตั้ง — แถบจะขึ้น <b>"ควรตั้งศูนย์ใหม่"</b> เป็นสีแดงเมื่อเลยกำหนด
+     และการ <b>reconnect</b> จะล้างจุดอ้างอิงทิ้งอัตโนมัติ (fusion เริ่ม heading ใหม่)</p>
+
+  <p>ปุ่ม <b>ตั้งศูนย์ (tare)</b> = “ท่านี้คือ 0°” (ใช้<b>ค่าเฉลี่ย 1 วินาทีล่าสุด</b> ไม่ใช่ sample เดียว
+     ณ ตอนกด และจะ<b>ปฏิเสธถ้ายังขยับอยู่</b>เกิน 2° เพราะจุดอ้างอิงที่เพี้ยนจะติดไปทั้ง session)
+     <b>ล้าง</b> = กลับไปอ้างอิงตัวอย่างแรก</p>
+  <p><b>ทิศ + ถูกกำหนดจากการขยับครั้งแรก</b>ที่ชัด ๆ หลัง tare (ปกติคือ “งอขึ้น”)
+     ⇒ ถ้าอยากได้ + = ขึ้น ให้กวาดขึ้นก่อนหนึ่งครั้ง</p>
+  <p>กฎตรวจตัวเอง: <b><code>pose Δ</code> ควรใกล้เคียง <code>gravity</code></b> เมื่องอข้อต่อจริง
+     (แกนนอน) — ถ้า <code>pose Δ</code> ขึ้นแต่ <code>gravity</code> ~0 แปลว่ากำลัง<b>บิด</b>
+     (รอบแกนดิ่ง) ไม่ใช่การงอ</p>
+</section>
+
 <section id="endpoints">
   <h2>HTTP endpoints</h2>
   <table>
@@ -293,6 +342,9 @@
     <tr><td><code>/camera</code></td><td>JSON สถานะกล้อง: device, width/height, fps, frames, encoded, reopens, selected_uid, needs_selection</td></tr>
     <tr><td><code>/camera/devices</code></td><td>รายการกล้องที่ AVFoundation เห็นตอนนี้ (uid, ชื่อ, model, max fps) — ใช้โดยปุ่ม Scan</td></tr>
     <tr><td><code>/camera/select?uid=…</code></td><td>ปักหมุดกล้องตาม uniqueID (uid ว่าง = ยกเลิก/ปิดกล้อง) — ใช้โดยปุ่มเชื่อมต่อ</td></tr>
+    <tr><td><code>/relative</code></td><td>มุมระหว่าง 2 เครื่อง: total, signed, axis, scatter, gravity, drift, ages</td></tr>
+    <tr><td><code>/relative/tare</code></td><td>ใช้ท่าปัจจุบันเป็นจุดอ้างอิง (ท่าเหยียดตรง)</td></tr>
+    <tr><td><code>/relative/reset</code></td><td>ล้างจุดอ้างอิง + ประวัติการขยับ</td></tr>
     <tr><td><code>/stream.mjpg</code></td><td>MJPEG preview (ใช้กับ <code>&lt;img&gt;</code> ได้ตรง ๆ)</td></tr>
     <tr><td><code>/frame.jpg</code></td><td>ภาพนิ่งล่าสุด</td></tr>
     <tr><td><code>/config</code></td><td>JSON: <code>nominal_hz</code>, <code>expected_units</code></td></tr>

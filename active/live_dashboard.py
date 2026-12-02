@@ -58,8 +58,11 @@ Design notes
 
 import argparse
 import asyncio
+import collections
 import json
+import math
 import signal
+import statistics
 import sys
 import threading
 import time
@@ -94,6 +97,7 @@ from connect_two_devices import (  # noqa: E402
 import sensor_bus  # noqa: E402
 from recorder import SessionRecorder  # noqa: E402
 from orphe_core import Orphe  # noqa: E402
+import angles as AN  # noqa: E402
 from camera import CameraSource, list_cameras  # noqa: E402
 from paths import (  # noqa: E402
     COLUMNS_PATH,
@@ -165,6 +169,7 @@ class Store:
                 "acc": (0.0, 0.0, 0.0),
                 "gyro": (0.0, 0.0, 0.0),
                 "quat": (1.0, 0.0, 0.0, 0.0),
+                "quat_t": 0.0,
                 "samples": 0,
                 "rate": 0.0,
                 "lost": 0,
@@ -233,7 +238,19 @@ class Store:
         self._write(address, "gyro", (x, y, z))
 
     def set_quat(self, address, w, x, y, z):
-        self._write(address, "quat", (w, x, y, z))
+        """Store the quaternion *and when it arrived*.
+
+        The timestamp is not decoration: the relative angle pairs the two units'
+        samples, so a page showing a number computed from one unit's 5 ms-old
+        quat and the other's 900 ms-old one would be lying quietly.
+        """
+        with self._lock:
+            unit = self._units.get(address)
+            if unit is None:
+                return
+            unit["quat"] = (w, x, y, z)
+            unit["quat_t"] = time.monotonic()
+            self._version += 1
 
     def set_retry(self, address, attempts, error, next_in_s):
         """Reconnect state, so the page can say why a unit is missing."""
@@ -245,7 +262,8 @@ class Store:
                     "address": address, "label": unit_label(address),
                     "number": unit_number(address), "connected": False,
                     "acc": (0.0, 0.0, 0.0), "gyro": (0.0, 0.0, 0.0),
-                    "quat": (1.0, 0.0, 0.0, 0.0), "samples": 0, "rate": 0.0,
+                    "quat": (1.0, 0.0, 0.0, 0.0), "quat_t": 0.0,
+                    "samples": 0, "rate": 0.0,
                     "lost": 0, "drops": 0, "rssi": None, "mtu": None,
                     "last_seen": 0.0, "battery": 0, "lr": 0, "rec": 0,
                     "auto_run": 0, "led": 0, "log_high": 0, "log_low": 0,
@@ -315,8 +333,355 @@ class Store:
         with self._lock:
             return self._version
 
+    def relative_inputs(self, numbers):
+        """The two units' latest orientation + gravity, keyed by bench number.
+
+        `quat_age_s`/`acc_age_s` come along because a relative angle computed from
+        one unit's fresh sample and the other's stale one is worse than no number
+        at all: it looks confident and is wrong.
+        """
+        now = time.monotonic()
+        out = {}
+        with self._lock:
+            for unit in self._units.values():
+                if unit.get("number") not in numbers:
+                    continue
+                out[unit["number"]] = {
+                    "label": unit["label"],
+                    "connected": unit["connected"],
+                    "quat": tuple(unit["quat"]),
+                    "acc": tuple(unit["acc"]),
+                    "gyro": tuple(unit["gyro"]),
+                    "quat_age_s": (now - unit["quat_t"]) if unit["quat_t"] else None,
+                    "acc_age_s": (now - unit["last_seen"]) if unit["last_seen"] else None,
+                }
+        return out
+
 
 STORE = Store()
+
+
+# --------------------------------------------------------------------------- #
+# relative orientation (mounting check, live)
+# --------------------------------------------------------------------------- #
+# Which unit sits on which side of the joint. The arm/leg layout is unit_2
+# proximal (upper arm / thigh) and unit_1 distal (forearm / shank); swapping these
+# two numbers flips the sign of everything, nothing else.
+PROXIMAL_UNIT = 2
+DISTAL_UNIT = 1
+REL_TASK_SEC = 0.1          # 10 Hz is plenty for a number a person reads
+REL_HISTORY_SEC = 20.0      # how much movement to keep for the joint-axis fit
+REL_SPREAD_MIN_DEG = 15.0   # less movement than this and there is no axis to find
+# A tare captures "this pose is zero". One sample would inherit whatever jitter or
+# mid-swing motion the instant of the click had, so the reference is the mean of the
+# last second - and it refuses rather than silently baking in a moving hand.
+TARE_WINDOW_S = 1.0
+# Yaw-bias compensation. A 6-axis fusion has no absolute heading, so a static unit
+# still spins about the vertical at its gyro bias - measured on this pair: 0.11 and
+# -0.29 deg/s, i.e. ~0.4 deg/s of relative drift, 24 deg per minute (see
+# angles.undo_yaw_drift). The bias is estimated from `gyro . gravity` while the
+# unit is quiet, integrated, and subtracted; `BIAS_STILL_DPS` is what separates
+# "quiet" from "somebody is moving".
+# The estimate is the *median* of `gyro . gravity` over the quiet samples of the
+# last 30 s, not a running average: an average lets a slow sweep (the way you are
+# told to move a joint - 5 deg/s is still "quiet" by any loose threshold) drag the
+# bias along with it, and a wrong bias integrates into a wrong correction. That is
+# exactly how a 0.40 deg/s estimate decayed to 0.06 and made the pose "not return"
+# to zero. Only `|gyro| < 2 deg/s` samples count, which the real bias (0.1-1.0) fits
+# comfortably and a moving limb does not.
+BIAS_STILL_DPS = 2.0
+BIAS_MEDIAN_S = 30.0
+BIAS_WARMUP = 20
+TARE_STILL_DEG = 2.0        # spread of the reference window we accept
+TARE_MIN_SAMPLES = 3
+
+
+def mean_quat(quats):
+    """Sign-aligned mean of unit quaternions, normalised (no numpy here).
+
+    q and -q are the same rotation, so the sum has to flip the ones pointing the
+    other way first - otherwise a reference pose oscillating around a large angle
+    averages to the identity.
+    """
+    ref = quats[0]
+    acc = [0.0, 0.0, 0.0, 0.0]
+    for q in quats:
+        sign = 1.0 if sum(a * b for a, b in zip(q, ref)) >= 0 else -1.0
+        for i in range(4):
+            acc[i] += sign * q[i]
+    return AN.qnorm(tuple(acc))
+
+
+class RelativeState:
+    """Live mounting numbers between the two units, sampled from `STORE`.
+
+    All the math is `angles.py` - the same module `relative_check.py` uses offline -
+    so the number on the page and the number in a report cannot drift apart.
+
+    What it reports, and why:
+      total      unsigned angle between the two units (0-180). On a straight limb
+                 with identical mounts this is small; ~180 means a flipped mount.
+      gravity    angle between the two accelerometers' gravity vectors. Drift-free,
+                 needs no quaternion convention - the cross-check that tells you
+                 when to distrust `total`.
+      axis       the joint axis, but only once the joint has actually moved: a
+                 static pose has no axis to estimate, so `total` carries no sign.
+      signed     angle about that axis - the only number that tells a flexion from
+                 an extension (both read +-90 otherwise).
+      scatter    spread of the per-sample axes around the fitted axis: 1-3 deg on a
+                 clean hinge, more when the strap twists or the mount is loose.
+      drift      change of `total` since the tare (or since start), i.e. the number
+                 that disqualifies a long take: the two yaws float apart.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._tare_rel = None       # relative quat captured as "straight"
+        self._base_rel = None       # first relative quat seen (the default reference)
+        self._tare_at = None
+        self._axis = None           # movement-derived joint axis (proximal frame)
+        self._hist = collections.deque()   # (t, change quat, total) inside the window
+        self._recent = collections.deque()  # (t, relative quat) for a still tare
+        self._bias = {}             # unit number -> deg/s about the vertical
+        self._quiet = {}            # unit -> deque of (t, gyro . gravity) while still
+        self._bias_n = {}           # quiet samples behind each bias
+        self._psi = {}              # unit number -> accumulated yaw drift, deg
+        self._last_t = None
+        self._last_now = None       # the clock `update` uses, so tare() agrees with it
+        self._was_connected = {}    # unit number -> bool, to notice a reconnect
+        self._tare_invalidated = None
+        self._first_total = None
+        self._block = {"ok": False, "reason": "waiting for both units"}
+
+    # -- control ---------------------------------------------------------- #
+    def tare(self):
+        """Make the current pose the reference ("this is straight").
+
+        The reference is the *mean of the last second*, not the sample at the instant
+        of the click: one sample inherits its jitter, and a click while the joint is
+        still moving would bake that motion into "zero" for the rest of the session.
+        If the window moved more than `TARE_STILL_DEG` it refuses and says so.
+
+        Clears the movement history (its changes are relative to the old reference)
+        but keeps the joint axis: the axis belongs to the joint, not to the pose.
+        """
+        now = self._last_now if self._last_now is not None else time.monotonic()
+        with self._lock:
+            window = [q for t, q in self._recent if now - t <= TARE_WINDOW_S]
+        if not window:
+            return {"ok": False, "error": "no samples yet"}
+        if len(window) < TARE_MIN_SAMPLES:
+            return {"ok": False,
+                    "error": f"only {len(window)} sample(s) in the last "
+                             f"{TARE_WINDOW_S:.0f}s - wait a moment and press again"}
+        ref = mean_quat(window)
+        spread = max(AN.q_angle(AN.relative(ref, q)) for q in window)
+        if spread > TARE_STILL_DEG:
+            return {"ok": False, "spread_deg": round(spread, 2),
+                    "error": f"the pose moved {spread:.1f} deg in the last "
+                             f"{TARE_WINDOW_S:.0f}s - hold still and press again"}
+        with self._lock:
+            self._tare_rel = ref
+            self._tare_at = now
+            self._hist.clear()
+            self._first_total = AN.q_angle(ref)
+            # The joint axis belongs to the joint *as mounted*. Keeping it across a
+            # tare made `signed` report the projection onto an axis measured in an
+            # earlier pose (a re-strapped unit, or a different limb) - which is how
+            # "back to the reference" showed -40 deg on a vertical-axis change.
+            self._axis = None
+            self._tare_invalidated = None
+        return {"ok": True, "total": round(AN.q_angle(ref), 2),
+                "spread_deg": round(spread, 2), "samples": len(window)}
+
+    def _forget_reference(self, why):
+        """Throw the tare away: a reconnect restarts the unit's heading, so the
+        old reference no longer means anything and every number after it would be
+        a lie that looks plausible."""
+        with self._lock:
+            self._tare_rel = None
+            self._tare_at = None
+            self._base_rel = None
+            self._first_total = None
+            self._hist.clear()
+            self._recent.clear()
+            self._psi = {}
+            self._tare_invalidated = why
+
+    def reset(self):
+        self._tare_invalidated = None
+        with self._lock:
+            self._tare_rel = None
+            self._base_rel = None
+            self._tare_at = None
+            self._axis = None
+            self._hist.clear()
+            self._first_total = None
+        return {"ok": True}
+
+    # -- sampling (called from the asyncio loop, 10 Hz) -------------------- #
+    def update(self, store, now=None):
+        now = time.monotonic() if now is None else now
+        self._last_now = now
+        units = store.relative_inputs((PROXIMAL_UNIT, DISTAL_UNIT))
+        prox, dist = units.get(PROXIMAL_UNIT), units.get(DISTAL_UNIT)
+        block = {
+            "ok": False, "reason": None, "total": None, "signed": None,
+            "axis": None, "axis_source": None, "scatter": None, "drift": None,
+            "gravity": None, "convention": None, "state": None,
+            "tared": self._tare_rel is not None, "tare_age_s": None,
+            "ages_ms": {}, "stale": False,
+            "compensated": False, "drift_dps": None,
+            "bias_dps": {str(k): round(v, 3) for k, v in self._bias.items()},
+            "psi_deg": {str(k): round(v, 2) for k, v in self._psi.items()},
+            "quiet_samples": {str(k): self._bias_n.get(k, 0)
+                              for k in (PROXIMAL_UNIT, DISTAL_UNIT)},
+            "tare_invalidated": self._tare_invalidated,
+        }
+        ages = {}
+        for name, unit in ((PROXIMAL_UNIT, prox), (DISTAL_UNIT, dist)):
+            if unit is not None and unit["quat_age_s"] is not None:
+                ages[name] = round(unit["quat_age_s"] * 1e3, 1)
+        block["ages_ms"] = ages
+        for number, unit in ((PROXIMAL_UNIT, prox), (DISTAL_UNIT, dist)):
+            if unit is None:
+                continue
+            if self._was_connected.get(number) and not unit["connected"]:
+                # the fusion restarts its heading on a new link, so the tare and the
+                # accumulated drift correction no longer mean anything
+                self._forget_reference(f"unit_{number} reconnected - tare again")
+                block["tare_invalidated"] = self._tare_invalidated
+                block["tared"] = False
+                block["tare_age_s"] = None
+            self._was_connected[number] = unit["connected"]
+        if prox is None or dist is None:
+            block["reason"] = f"need both units (unit_{PROXIMAL_UNIT} proximal, " \
+                              f"unit_{DISTAL_UNIT} distal)"
+            return self._publish(block, now)
+        if not (prox["connected"] and dist["connected"]):
+            block["reason"] = "a unit is not connected"
+            return self._publish(block, now)
+        # `ages` is already in milliseconds - compare in milliseconds only once.
+        if len(ages) != 2 or any(age > STALE_SEC * 1e3 for age in ages.values()):
+            block["reason"] = "waiting for recent samples from both units"
+            block["stale"] = True
+            return self._publish(block, now)
+
+        # The same field order as the CSVs: what the store holds is exactly what
+        # the recorder writes, so live and offline cannot disagree.
+        q_prox = AN.quat_from_csv(*prox["quat"])
+        q_dist = AN.quat_from_csv(*dist["quat"])
+
+        dt = 0.0 if self._last_t is None else min(max(now - self._last_t, 0.0), 1.0)
+        self._last_t = now
+        for number, unit, q in ((PROXIMAL_UNIT, prox, q_prox),
+                                (DISTAL_UNIT, dist, q_dist)):
+            up = AN.rotate(q, AN.WORLD_UP)          # the vertical, in this body frame
+            gyro = unit.get("gyro") or (0.0, 0.0, 0.0)
+            w_vert = sum(a * b for a, b in zip(gyro, up))
+            quiet = math.sqrt(sum(c * c for c in gyro)) < BIAS_STILL_DPS
+            samples = self._quiet.setdefault(number, collections.deque())
+            if quiet and dt > 0:
+                samples.append((now, w_vert))
+            while samples and now - samples[0][0] > BIAS_MEDIAN_S:
+                samples.popleft()
+            window = [value for stamp, value in samples if now - stamp <= BIAS_MEDIAN_S]
+            if len(window) >= BIAS_WARMUP:
+                self._bias[number] = statistics.median(window)
+                self._bias_n[number] = len(window)
+            if self._bias_n.get(number, 0) >= BIAS_WARMUP and self._bias.get(number):
+                self._psi[number] = self._psi.get(number, 0.0) + self._bias[number] * dt
+
+        raw_rel = AN.relative(q_prox, q_dist)
+        compensated = (self._bias_n.get(PROXIMAL_UNIT, 0) >= BIAS_WARMUP
+                       and self._bias_n.get(DISTAL_UNIT, 0) >= BIAS_WARMUP)
+        rel = (AN.undo_yaw_drift(raw_rel,
+                                 self._psi.get(PROXIMAL_UNIT, 0.0),
+                                 self._psi.get(DISTAL_UNIT, 0.0))
+               if compensated else raw_rel)
+        total = AN.q_angle(rel)
+        block.update({
+            "ok": True,
+            "total": round(total, 2),
+            "rel_quat": rel,
+            "gravity": round(AN.gravity_tilt(prox["acc"], dist["acc"]), 2),
+            "convention": round(max(AN.gravity_error(q_prox, prox["acc"]),
+                                    AN.gravity_error(q_dist, dist["acc"])), 2),
+            "proximal": prox["label"], "distal": dist["label"],
+            "compensated": compensated,
+            "drift_dps": (round(self._bias[PROXIMAL_UNIT] - self._bias[DISTAL_UNIT], 3)
+                          if compensated else None),
+            # diagnostics: the per-unit bias estimates and the drift they have
+            # accumulated. If `pose Δ` grows while these look wrong, the estimator
+            # is the suspect - watch them across a movement.
+            "bias_dps": {str(k): round(v, 3) for k, v in self._bias.items()},
+            "psi_deg": {str(k): round(v, 2) for k, v in self._psi.items()},
+            "quiet_samples": {str(k): self._bias_n.get(k, 0)
+                              for k in (PROXIMAL_UNIT, DISTAL_UNIT)},
+        })
+        if self._first_total is None:
+            self._first_total = total
+        block["drift"] = round(total - self._first_total, 2)
+        if self._tare_at is not None:
+            block["tare_age_s"] = round(now - self._tare_at, 1)
+
+        # Changes since the reference pose. The reference is the tare if one was
+        # taken, otherwise the *first* sample - not the previous one, which would
+        # make every change a 100 ms delta and the axis fit impossible.
+        if self._base_rel is None:
+            self._base_rel = rel
+        with self._lock:
+            self._recent.append((now, rel))
+            while self._recent and now - self._recent[0][0] > 2.0 * TARE_WINDOW_S:
+                self._recent.popleft()
+        ref = self._tare_rel if self._tare_rel is not None else self._base_rel
+        change = AN.qmul(rel, AN.qconj(ref)) if ref is not None else rel
+        block["offset"] = round(AN.q_angle(change), 2)
+        offset_axis = AN.q_axis(change)
+        if offset_axis is not None:
+            block["axis"] = [round(c, 3) for c in offset_axis]
+            block["axis_source"] = "offset"
+
+        # keep the recent movement, fit the joint axis when there is enough of it
+        self._hist.append((now, change, AN.q_angle(change)))
+        while self._hist and now - self._hist[0][0] > REL_HISTORY_SEC:
+            self._hist.popleft()
+        totals = [h[2] for h in self._hist]
+        if len(totals) >= 12 and (max(totals) - min(totals)) >= REL_SPREAD_MIN_DEG:
+            fit = AN.estimate_axis([h[1] for h in self._hist])
+            if fit["axis"] is not None:
+                self._axis = fit["axis"]
+                block["axis"] = [round(c, 3) for c in fit["axis"]]
+                block["axis_source"] = "movement"
+                block["scatter"] = fit["scatter_deg"]
+        if self._axis is not None:
+            signed = AN.signed_angle(change, self._axis)
+            block["signed"] = round(signed, 2)
+            if AN.q_angle(change) > 170.0:
+                block["state"] = "AMBIGUOUS (~180: + and - look the same)"
+            elif abs(signed) < 5.0:
+                block["state"] = "STRAIGHT"
+            elif signed > 0:
+                block["state"] = "FLEXED +"
+            else:
+                block["state"] = "FLEXED -"
+        return self._publish(block, now)
+
+    def _publish(self, block, now):
+        with self._lock:
+            # keep rel_quat for tare(); it is a tuple, so it never reaches JSON
+            self._block = block
+        return block
+
+    def snapshot(self):
+        """JSON-safe copy for the SSE payload."""
+        with self._lock:
+            block = dict(self._block)
+        block.pop("rel_quat", None)
+        return block
+
+
+RELATIVE = RelativeState()
 
 # The take in progress (or the last one, so the UI can show its summary).
 RECORDER = None
@@ -793,10 +1158,24 @@ def record_status():
     return RECORDER.status() if RECORDER is not None else None
 
 
+async def relative_task():
+    """Sample the relative orientation at 10 Hz (cheap: ~50 float ops)."""
+    while True:
+        await asyncio.sleep(REL_TASK_SEC)
+        try:
+            RELATIVE.update(STORE)
+        except Exception as exc:      # never take the dashboard down for this
+            print(f"  ! relative: {type(exc).__name__}: {exc}")
+            with RELATIVE._lock:
+                RELATIVE._block = {"ok": False,
+                                   "reason": f"{type(exc).__name__}: {exc}"}
+
+
 def full_snapshot():
-    """What the page gets: sensor state plus the take in progress."""
+    """What the page gets: sensor state, the take in progress, the mounting check."""
     snap = STORE.snapshot()
     snap["record"] = record_status()
+    snap["relative"] = RELATIVE.snapshot()
     return snap
 
 
@@ -894,6 +1273,12 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_camera_devices()
         elif path == "/camera/select":
             self.handle_camera_select()
+        elif path == "/relative":
+            self.send_json(RELATIVE.snapshot())
+        elif path == "/relative/tare":
+            self.send_json(RELATIVE.tare())
+        elif path == "/relative/reset":
+            self.send_json(RELATIVE.reset())
         elif path == "/snapshot":
             body = json.dumps(full_snapshot()).encode()
             self.send_response(200)
@@ -1201,6 +1586,7 @@ async def run(args):
         asyncio.create_task(rssi_task(hub)),
         asyncio.create_task(device_info_task(hub)),
         asyncio.create_task(record_task()),
+        asyncio.create_task(relative_task()),
     ]
 
     # Cooperative shutdown: Ctrl+C sets an event instead of cancelling this

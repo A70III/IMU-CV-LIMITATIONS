@@ -127,6 +127,24 @@
   .pickrow select:disabled { background: #f6f8fa; color: #8c959f; }
   .pickrow .note { font-size: 11px; color: #6e7781; }
   .pickrow .note.warn { color: #cf222e; }
+
+  /* relative orientation (mounting check) */
+  .relbar { display: flex; align-items: center; gap: 18px; flex-wrap: wrap;
+            padding: 8px 14px; margin: 0 0 12px; background: #f6f8fa;
+            border: 1px solid #d0d7de; border-radius: 8px;
+            font: 12px/1.5 ui-monospace, SFMono-Regular, Menlo, monospace; }
+  .relbar.nodata { color: #6e7781; }
+  .relbar .rel-title { font-size: 10.5px; letter-spacing: .08em; color: #6e7781;
+                       text-transform: uppercase; font-weight: 600; }
+  .relbar .rel-total { font-size: 26px; font-weight: 600; color: #0550ae;
+                       font-variant-numeric: tabular-nums; line-height: 1; }
+  .relbar .rel-total small { font-size: 12px; font-weight: 500; color: #6e7781; }
+  .relbar .rel-state { font-weight: 600; color: #1a7f37; }
+  .relbar .rel-state.neg { color: #bc4c00; }
+  .relbar .rel-state.warn { color: #cf222e; }
+  .relbar .rel-grid { display: flex; gap: 14px; flex-wrap: wrap; }
+  .relbar .rel-grid b { color: #1f2328; font-weight: 600; }
+  .relbar .rel-actions { display: flex; gap: 6px; margin-left: auto; }
 </style>
 </head>
 <body>
@@ -149,6 +167,33 @@
   </div>
 </div>
 <div id="rec-status" class="recbar" style="display:none"></div>
+
+<!-- relative orientation between the two units: the mounting check, live -->
+<!-- The big number is the change since the reference (tare), because that is the
+     number a person means by "0 here, 90 when flexed". `total` is the absolute
+     angle between the two units and stays put through a tare - it is the one that
+     reads ~180 when a unit is mounted upside down. -->
+<div id="relbar" class="relbar nodata">
+  <span class="rel-title" id="rel-what">pose Δ</span>
+  <span class="rel-total" id="rel-total">—</span>
+  <span class="rel-state" id="rel-state"></span>
+  <div class="rel-grid">
+    <span>signed <b id="rel-signed">—</b></span>
+    <span>total <b id="rel-abs">—</b></span>
+    <span>gravity <b id="rel-grav">—</b></span>
+    <span>axis <b id="rel-axis">—</b></span>
+    <span>scatter <b id="rel-scatter">—</b></span>
+    <span>drift <b id="rel-drift">—</b></span>
+    <span>age <b id="rel-age">—</b></span>
+    <span>quat↔acc <b id="rel-conv">—</b></span>
+  </div>
+  <span class="rel-actions">
+    <button class="btn small" id="rel-tare" type="button"
+            title="ใช้ท่าปัจจุบันเป็นจุดอ้างอิง (ท่าเหยียดตรง)">ตั้งศูนย์ (tare)</button>
+    <button class="btn small" id="rel-reset" type="button"
+            title="ล้างจุดอ้างอิงและประวัติการขยับ">ล้าง</button>
+  </span>
+</div>
 
 <main id="row">
   <!-- camera (unit cards are inserted before this one) -->
@@ -412,7 +457,149 @@ function render(snap) {
     : `no live sensor data · ${drops} drop(s) — กดปุ่มที่ตัวเครื่อง`;
 
   renderRecord(snap.record);
+  renderRelative(snap.relative);
 }
+
+// ---- relative orientation (mounting check) --------------------------------
+// The math is `angles.py` on the server; this only formats it. Everything with a
+// sign or an axis depends on having seen the joint *move*: a static pose has no
+// axis, so `signed` stays empty until the joint has swept ~15 deg.
+const relBar = document.getElementById('relbar');
+const relEl = {
+  total: document.getElementById('rel-total'),
+  state: document.getElementById('rel-state'),
+  signed: document.getElementById('rel-signed'),
+  abs: document.getElementById('rel-abs'),
+  what: document.getElementById('rel-what'),
+  grav: document.getElementById('rel-grav'),
+  axis: document.getElementById('rel-axis'),
+  scatter: document.getElementById('rel-scatter'),
+  drift: document.getElementById('rel-drift'),
+  age: document.getElementById('rel-age'),
+  conv: document.getElementById('rel-conv'),
+};
+const relDeg = (v, d = 1) => (v === null || v === undefined ? '—' : `${v.toFixed(d)}°`);
+// The panel is re-rendered on every SSE push (10 Hz), so a message set by a button
+// would be gone in 100 ms. A short-lived flash outranks the computed state.
+let relFlash = null;
+const relFlashSet = (text, warn) => {
+  relFlash = { text, warn: !!warn, until: Date.now() + 5000 };
+};
+const relVec = (v) => (v ? v.map((c) => c.toFixed(2)).join(',') : '—');
+
+function renderRelative(rel) {
+  if (!rel) { relBar.classList.add('nodata'); return; }
+  if (!rel.ok) {
+    relBar.classList.add('nodata');
+    relEl.what.textContent = 'relative';
+    relEl.total.textContent = rel.reason || 'waiting';
+    relEl.total.style.fontSize = '13px';
+    relEl.state.textContent = rel.stale ? '(samples too old)' : '';
+    relEl.state.className = 'rel-state';
+    for (const k of ['signed', 'abs', 'grav', 'axis', 'scatter', 'drift', 'age', 'conv']) {
+      relEl[k].textContent = '—';
+    }
+    return;
+  }
+  relBar.classList.remove('nodata');
+
+  // Big number: how much the pose has changed since the reference. After a tare
+  // this is 0, and flexing the joint is what moves it - which is exactly the
+  // number a mounting check is after.
+  const off = rel.offset;
+  const offAbs = off === null || off === undefined ? null : Math.abs(off);
+  const big = offAbs === null ? rel.total : off;
+  relEl.total.style.fontSize = '';
+  relEl.total.innerHTML = `${big.toFixed(1)}<small>°</small>`;
+  // A tare is only as good as its age: with ~0.4 deg/s of residual drift, 10 s is
+  // the point where the number has moved by more than a mounting tolerance.
+  const tareOld = rel.tared && rel.tare_age_s !== null && rel.tare_age_s > 10;
+  relEl.what.textContent = (rel.tared
+    ? `pose Δ · since tare${rel.tare_age_s !== null ? ` (${Math.round(rel.tare_age_s)}s)` : ''}`
+    : 'pose Δ · since start (ยังไม่ได้ตั้งศูนย์)')
+    + (tareOld ? ' · ควรตั้งศูนย์ใหม่' : '');
+  relEl.what.style.color = tareOld ? '#cf222e' : '';
+
+  // The server's `state` describes flexion about the joint axis. The pose can also
+  // change without any flexion (lifting the units, re-strapping, twisting them) -
+  // saying "STRAIGHT" when the pose moved 10 deg off-axis is technically true and
+  // practically wrong, so it is called out.
+  let st = rel.state || '';
+  let stClass = 'rel-state';
+  if (offAbs !== null && offAbs >= 5 && rel.signed !== null && Math.abs(rel.signed) < 5) {
+    st = `MOVED OFF-AXIS · pose Δ ${off.toFixed(1)}° · flex ${rel.signed.toFixed(1)}°`;
+    stClass += ' warn';
+  } else if (rel.signed === null && offAbs !== null && offAbs >= 5) {
+    st = `moved ${off.toFixed(1)}° — ยังไม่พอสำหรับหาแกน`;
+  } else if (!st && rel.tare_invalidated && !rel.tared) {
+    st = rel.tare_invalidated;
+    stClass += ' warn';
+  } else if (!st && rel.signed === null) {
+    st = rel.tared
+      ? 'กวาดข้อต่อขึ้น ~90° (การขยับครั้งแรกกำหนดทิศ +)'
+      : 'ตั้งศูนย์ตอนเหยียดตรงก่อน แล้วกวาดขึ้น ~90°';
+  } else if (st.includes('-')) {
+    stClass += ' neg';
+  } else if (st.includes('AMBIGUOUS')) {
+    stClass += ' warn';
+  }
+  if (relFlash && Date.now() < relFlash.until) {
+    st = relFlash.text;
+    stClass = 'rel-state' + (relFlash.warn ? ' warn' : '');
+  } else if (relFlash) {
+    relFlash = null;
+  }
+  relEl.state.textContent = st;
+  relEl.state.className = stClass;
+
+  relEl.signed.textContent = relDeg(rel.signed);
+  relEl.abs.textContent = relDeg(rel.total);
+  // gravity is the drift-free cross-check: it should track the *pose change* when
+  // the joint flexes about a horizontal axis (both = the joint angle). A large
+  // pose change with gravity ~0 is a twist about the vertical, not a flexion.
+  relEl.grav.textContent = relDeg(rel.gravity);
+  relEl.grav.style.color = (rel.gravity !== null && offAbs !== null
+    && Math.abs(Math.abs(rel.gravity) - offAbs) > 10) ? '#cf222e' : '';
+  relEl.axis.textContent = rel.axis
+    ? `${relVec(rel.axis)}${rel.axis_source ? ` (${rel.axis_source})` : ''}`
+    : '—';
+  relEl.scatter.textContent = relDeg(rel.scatter, 2);
+  relEl.scatter.style.color = (rel.scatter !== null && rel.scatter > 5) ? '#cf222e' : '';
+  // the residual yaw drift we are correcting, in deg/s, and whether it is on
+  relEl.drift.textContent = rel.drift_dps === null || rel.drift_dps === undefined
+    ? '—'
+    : `${rel.drift_dps.toFixed(2)}°/s${rel.compensated ? ' comp' : ''}`;
+  relEl.drift.title = 'yaw drift ที่ประมาณได้จาก gyro bias (ก่อนหักออก) - '
+    + 'comp = กำลังชดเชยอยู่, ไม่มี comp = ยังไม่มีค่าประมาณ (ต้องนิ่งสักครู่)';
+  const ages = rel.ages_ms || {};
+  const vals = Object.values(ages);
+  relEl.age.textContent = vals.length
+    ? `${Math.min(...vals).toFixed(0)}/${Math.max(...vals).toFixed(0)} ms` : '—';
+  relEl.conv.textContent = relDeg(rel.convention, 1);
+  relEl.conv.style.color = (rel.convention !== null && rel.convention > 20)
+    ? '#cf222e' : '';
+  relEl.conv.title = 'มุมระหว่าง gravity ที่ได้จาก quat กับที่วัดได้จริง - '
+    + 'ถ้าเกิน ~20° แปลว่า convention ของ quat ไม่ตรง';
+}
+
+function relPost(path, okText) {
+  fetch(path)
+    .then((r) => r.json())
+    .then((res) => {
+      if (!res.ok) { relFlashSet(res.error || 'ไม่สำเร็จ', true); return; }
+      const spread = res.spread_deg === undefined ? '' : ` · นิ่งดี (spread ${res.spread_deg}°)`;
+      relFlashSet((okText ? okText() : '') + spread, false);
+    })
+    .catch(() => relFlashSet('ไม่สำเร็จ', true));
+}
+
+document.getElementById('rel-tare').addEventListener('click', () => {
+  relPost('/relative/tare',
+    () => 'ตั้งศูนย์แล้ว — ท่านี้คือ 0° · ทิศ + คือการขยับครั้งแรก');
+});
+document.getElementById('rel-reset').addEventListener('click', () => {
+  relPost('/relative/reset', () => 'ล้างจุดอ้างอิงแล้ว');
+});
 
 // ---- recording ----------------------------------------------------------
 const nameInput = document.getElementById('session-name');
