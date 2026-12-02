@@ -1,6 +1,6 @@
 # CSV / file reference — recorded sessions
 
-Every take lands in `active/recordings/<session-name>_<YYYYmmdd-HHMMSS>/`.
+Every take lands in `active/data/recordings/<session-name>_<YYYYmmdd-HHMMSS>/`.
 This page documents every column of every file: what it is, its unit, and where
 the number comes from.
 
@@ -162,7 +162,7 @@ numbers. The end marker also gives you the drift over the whole take.
 ```python
 import pandas as pd
 
-base = "active/recordings/<session>"
+base = "active/data/recordings/<session>"
 imu  = pd.read_csv(f"{base}/sensors/unit_1_raw.csv")
 vid  = pd.read_csv(f"{base}/video/camera_index.csv")
 

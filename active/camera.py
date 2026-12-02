@@ -11,15 +11,23 @@ opened at 1920x1080 even for a 960 px preview.
 
 What this gives instead
 -----------------------
-* device chosen by name or model id ("iPhone" matches `iPhone14,5`), falling
-  back to the first available camera, so unplugging the phone does not break the
-  preview - it switches to the built-in camera.
+* device chosen **explicitly**: `list_cameras()` reports what AVFoundation
+  exposes right now and `CameraSource.set_target(uid)` pins one of them by
+  `uniqueID()`. Nothing is opened until something is picked, so a stray iPhone or
+  the built-in camera can never be recorded by accident. A `name_hint` ("iPhone"
+  matches `iPhone14,5`) is kept for scripts and `python camera.py [hint]`.
 * explicit format selection, capped at `capture_width` (1280 by default) which
   is a lot cheaper to decode than 1080p.
 * the device's presentation timestamp for every frame, kept in `status()`, which
   is the number a later IMU+video alignment needs.
 * a watchdog: if frames stop arriving the session is torn down and reopened, so
   a camera that disappears and comes back recovers without restarting anything.
+
+"Scanning for nearby iPhones" is *not* something an app can do: macOS decides
+which Continuity Cameras exist (same Apple ID, phone nearby, unlocked and awake)
+and only then lists them in the device array. A scan here is therefore a fresh
+look at that list - instant, no radio, and honest about what the OS is willing to
+hand over.
 
 Getting 60 fps out of the Continuity Camera
 -------------------------------------------
@@ -57,6 +65,12 @@ import objc
 # footage; the preview's JPEG quality does not apply to the recorded stream.
 VIDEO_BITRATE = 12_000_000
 VIDEO_KEYFRAME_INTERVAL = 60   # one keyframe per second at 60 fps
+
+# What the dashboard shows while no device has been picked. Deliberately not an
+# error in the "something broke" sense: opening a camera is now a decision, not a
+# guess, so this text is the only thing standing between you and the wrong phone.
+NO_SELECTION_ERROR = ("no camera selected - press Scan on the camera card, then "
+                     "pick the device and press connect")
 
 FRAME_WATCHDOG_SEC = 3.0     # no frames for this long -> reopen the device
 OPEN_TIMEOUT_SEC = 8.0       # no first frame after opening -> report an error
@@ -319,14 +333,78 @@ class VideoRecorder:
         }
 
 
+# --------------------------------------------------------------------------- #
+# device discovery
+# --------------------------------------------------------------------------- #
+def _field(fn, default=None):
+    """Read an AVFoundation property that may not exist on this macOS version."""
+    try:
+        return fn()
+    except Exception:
+        return default
+
+
+def list_cameras(iphone_only=False):
+    """Every video device AVFoundation exposes right now, ready for a UI.
+
+    This is the honest form of "scan for nearby iPhones": an app cannot discover
+    a phone that iOS has not published, so we list what the OS has made available
+    and let a human pick. Cheap enough to call on every button press (~1-3 ms),
+    and safe to call from the HTTP thread: it never touches a session.
+
+    Each entry carries the `uniqueID()` that `CameraSource.set_target()` pins, so
+    the pick survives the device leaving and coming back - the same phone can be
+    recorded tomorrow without matching on a name that might mean someone else.
+    """
+    out = []
+    try:
+        devices = AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeVideo)
+    except Exception:
+        return out
+    for dev in devices:
+        try:
+            model = _field(dev.modelID) or ""
+            dtype = str(_field(dev.deviceType) or "")
+            max_fps = 0.0
+            max_w = max_h = 0
+            for fmt in dev.formats():
+                dims = AVF.CMVideoFormatDescriptionGetDimensions(fmt.formatDescription())
+                max_w, max_h = max(max_w, int(dims.width)), max(max_h, int(dims.height))
+                for rng in fmt.videoSupportedFrameRateRanges():
+                    max_fps = max(max_fps, float(rng.maxFrameRate()))
+            entry = {
+                "uid": str(_field(dev.uniqueID) or ""),
+                "name": str(_field(dev.localizedName) or "(unnamed)"),
+                "model": model,
+                "type": dtype,
+                "external": any(k in dtype for k in ("External", "Continuity", "DeskView")),
+                "iphone": model.lower().startswith("iphone"),
+                "connected": bool(_field(dev.isConnected, True)),
+                "max_fps": round(max_fps, 1),
+                "max_width": max_w,
+                "max_height": max_h,
+            }
+        except Exception:
+            continue
+        if entry["uid"] and (not iphone_only or entry["iphone"]):
+            out.append(entry)
+    # iPhones first, then external cameras, then whatever is left (built-in)
+    out.sort(key=lambda d: (not d["iphone"], not d["external"], d["name"].lower()))
+    return out
+
+
 class CameraSource:
     """Keeps the newest JPEG of a camera; browser clients share one encode."""
 
-    def __init__(self, name_hint="iPhone", max_width=960, quality=70,
+    def __init__(self, name_hint=None, max_width=960, quality=70,
                  capture_width=1920, capture_height=1080, fps=TARGET_FPS,
                  preview_fps=PREVIEW_FPS, allow_fallback=False,
-                 video_bitrate=VIDEO_BITRATE):
+                 video_bitrate=VIDEO_BITRATE, uid=None):
         self.name_hint = name_hint
+        # Pinned by the UI (`set_target`): the AVFoundation uniqueID of the one
+        # device we are allowed to open. None means "nothing chosen yet".
+        self.target_uid = (uid or None)
+        self.selected_name = None
         self.max_width = max_width
         self.quality = quality
         self.capture_width = capture_width
@@ -341,7 +419,7 @@ class CameraSource:
         self.available = []
 
         self.ok = False
-        self.error = None
+        self.error = None if not self.needs_selection() else NO_SELECTION_ERROR
         self.device_name = None
         self.width = 0
         self.height = 0
@@ -390,10 +468,36 @@ class CameraSource:
     def restart(self):
         """Ask the worker to drop the session and open the device again."""
         self._reopen_times.clear()   # an explicit request resets the give-up counter
-        self.error = None
+        self.error = None if not self.needs_selection() else NO_SELECTION_ERROR
         self._force_reopen = True
         with self._lock:
             self._wakeup.notify_all()
+
+    # -- selection --------------------------------------------------------- #
+    def needs_selection(self):
+        """True while no device has been picked (uid or name_hint)."""
+        return not (self.target_uid or self.name_hint)
+
+    def set_target(self, uid, name=None):
+        """Pin the camera by AVFoundation `uniqueID`; None deselects.
+
+        Called from the HTTP thread when the page's picker is used. The worker
+        thread only reads `target_uid`/`name_hint`, and `_force_reopen` is the
+        hand-off, so no lock ordering games are needed. A pinned device that is
+        absent is *not* substituted: that is the whole point of pinning.
+        """
+        uid = (uid or "").strip() or None
+        changed = uid != self.target_uid
+        self.target_uid = uid
+        self.name_hint = None          # an explicit pick beats any CLI hint
+        self.selected_name = name or self.selected_name
+        self._reopen_times.clear()
+        self.error = None if uid else NO_SELECTION_ERROR
+        if changed or not uid:
+            self._force_reopen = True
+        with self._lock:
+            self._wakeup.notify_all()
+        return self.target_uid
 
     def status(self):
         with self._lock:
@@ -406,6 +510,9 @@ class CameraSource:
             "error": self.error,
             "device": self.device_name,
             "requested": self.name_hint,
+            "selected_uid": self.target_uid,
+            "selected_name": self.selected_name,
+            "needs_selection": self.needs_selection(),
             "matched": self.matched,
             "available": self.available,
             "width": self.width,
@@ -472,6 +579,11 @@ class CameraSource:
                 self._stop.wait(0.5)
                 continue
             if self._session is None:
+                if self.needs_selection():
+                    # Nothing picked yet: sit idle instead of enumerating the device
+                    # list every 2 s. set_target() flips _force_reopen and wakes us.
+                    self._stop.wait(0.5)
+                    continue
                 if not self._open():
                     self._stop.wait(2.0)
                     continue
@@ -519,9 +631,19 @@ class CameraSource:
 
     # -- session plumbing -------------------------------------------------- #
     def _pick_device(self):
-        """Return (device, matched_hint). matched is False for a fallback pick."""
+        """Return (device, matched). matched is False only for a fallback pick.
+
+        Priority: the uid pinned by the UI, then an explicit `name_hint` (CLI /
+        `python camera.py iPhone`), then the first device if `allow_fallback`.
+        """
         devices = AVF.AVCaptureDevice.devicesWithMediaType_(AVF.AVMediaTypeVideo)
         self.available = [d.localizedName() for d in devices]
+        if self.target_uid:
+            for dev in devices:
+                if dev.uniqueID() == self.target_uid:
+                    self.selected_name = dev.localizedName()
+                    return dev, True
+            return None, False      # the pinned phone is gone - never substitute
         hint = (self.name_hint or "").lower()
         if hint:
             for dev in devices:
@@ -557,9 +679,17 @@ class CameraSource:
         dev, matched = self._pick_device()
         if dev is None:
             names = ", ".join(self.available) or "none"
-            self.error = (f"requested camera {self.name_hint!r} is not available "
-                          f"(found: {names}) - unlock/keep the phone awake; retrying "
-                          f"every 2 s")
+            if self.target_uid:
+                self.error = (f"selected camera "
+                              f"{self.selected_name or self.target_uid!r} is not "
+                              f"available (uid {self.target_uid}; found: {names}) - "
+                              f"unlock/keep the phone awake, or Scan and pick again")
+            elif self.name_hint:
+                self.error = (f"requested camera {self.name_hint!r} is not available "
+                              f"(found: {names}) - unlock/keep the phone awake; "
+                              f"retrying every 2 s")
+            else:
+                self.error = NO_SELECTION_ERROR
             self.ok = False
             return False
         self.matched = matched
@@ -728,12 +858,21 @@ class CameraSource:
 
 
 # --------------------------------------------------------------------------- #
-# standalone check: python active/camera.py [name-hint]
+# standalone check: python active/camera.py --list    (what macOS exposes)
+#                   python active/camera.py [uid | name-hint]
 # --------------------------------------------------------------------------- #
 if __name__ == "__main__":
     import sys
-    hint = sys.argv[1] if len(sys.argv) > 1 else "iPhone"
-    cam = CameraSource(name_hint=hint)
+    if len(sys.argv) > 1 and sys.argv[1] in ("-l", "--list"):
+        for d in list_cameras():
+            kind = "iPhone" if d["iphone"] else ("external" if d["external"] else "built-in")
+            print(f"{d['name']!r:26} {d['model']:14} {kind:8} "
+                  f"{d['max_width']}x{d['max_height']}@{d['max_fps']:.0f}  {d['uid']}")
+        raise SystemExit(0)
+    # argv[1]: a uid (contains '-') or a name/model hint
+    arg = sys.argv[1] if len(sys.argv) > 1 else None
+    uid = arg if arg and "-" in arg else None
+    cam = CameraSource(uid=uid, name_hint=None if uid else (arg or "iPhone"))
     cam.start()
     try:
         for _ in range(6):

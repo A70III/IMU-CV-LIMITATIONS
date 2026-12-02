@@ -54,9 +54,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 import sensor_bus
-
-ACTIVE_DIR = Path(__file__).resolve().parent
-SESSION_ROOT = ACTIVE_DIR / "recordings"
+from paths import REPO_ROOT, SESSION_ROOT   # layout lives in exactly one place
 
 # v3 packs four samples per BLE packet, one packet every ~20 ms.
 SAMPLE_PERIOD_MS = 5.0
@@ -542,7 +540,7 @@ class SessionRecorder:
         def git_rev():
             try:
                 return subprocess.run(
-                    ["git", "-C", str(ACTIVE_DIR), "rev-parse", "--short", "HEAD"],
+                    ["git", "-C", str(REPO_ROOT), "rev-parse", "--short", "HEAD"],
                     capture_output=True, text=True, timeout=2).stdout.strip() or None
             except Exception:
                 return None

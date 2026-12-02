@@ -220,7 +220,7 @@ orphe.client._backend.get_rssi()   # CoreBluetooth ทำได้, BlueZ ไม
 | ไฟล์ | หน้าที่ |
 |---|---|
 | `active/live_dashboard.py` | server + BLE (ไม่มี HTML ฝังแล้ว) |
-| `active/dashboard.html` | หน้าเว็บทั้งหมด (แก้แล้ว reload ได้เลย ไม่ต้องรีสตาร์ท) |
+| `active/web/dashboard.html` | หน้าเว็บทั้งหมด (แก้แล้ว reload ได้เลย ไม่ต้องรีสตาร์ท) |
 
 ### static hertz
 
@@ -341,7 +341,7 @@ fit เส้นตรงกับ host time โดยใช้**เฉพาะ
 ### ไฟล์ที่ได้
 
 ```
-recordings/<YYYYmmdd-HHMMSS>/
+active/data/recordings/<YYYYmmdd-HHMMSS>/
     meta.json              fps, ช่วงเวลา wall clock, units, LR, battery, ranges
     unit_1_raw.csv         ทุก sample: seq, sample_in_packet, device_ms, host_ms, acc, gyro, quat
     unit_2_raw.csv
@@ -497,7 +497,12 @@ pyobjc-framework-AVFoundation   # อ่าน/ตั้ง format กล้อ�
 
 `active/camera.py` แก้ด้วย AVFoundation ตรงๆ:
 
-- เลือกอุปกรณ์จาก **ชื่อหรือ model id** (`--camera-name iPhone` match `iPhone14,5`) ถ้าไม่เจอ → ใช้ตัวแรก
+- เลือกอุปกรณ์จาก **uniqueID** ที่ผู้ใช้เลือกเองในหน้าเว็บ (ปุ่ม Scan → dropdown → เชื่อมต่อ,
+  หรือ `--camera-uid`); ชื่อเครื่องแสดงให้เลือก แต่ไม่ใช้ตัดสินใจ
+  — ถ้าไม่เลือกอะไรเลย กล้องจะ idle ไม่เปิด session (กันบันทึกผิดเครื่อง)
+  `--camera-name iPhone` (match `iPhone14,5`) ยังมีไว้สำหรับสคริปต์
+- "Scan" ไม่ใช่การยิง BLE หา iPhone รอบ ๆ (macOS ไม่ให้แอปทำ): มันอ่านรายการ
+  Continuity Camera ที่ OS ยอมเปิดให้ ณ ตอนนั้น การเลือกจึงเป็นของผู้ใช้ ไม่ใช่ heuristic
 - เลือก format ตาม `--camera-capture-width` (default 1280) — **ต้องสั่ง `setActiveFormat` หลัง `startRunning()`**
   ถ้าสั่งก่อนหน้าจะถูก preset ทับ กลับไป 1920x1080 (นี่คือบั๊กที่เจอและแก้แล้ว)
 - เก็บ **PTS ของทุกเฟรม** (`last_pts`) ไว้ใช้ตอน align กับ IMU ในอนาคต

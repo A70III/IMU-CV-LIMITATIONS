@@ -16,10 +16,22 @@ Usage
     .venv/bin/python active/live_dashboard.py --port 9000 --no-browser
     .venv/bin/python active/live_dashboard.py --led           # light both LEDs while streaming
     .venv/bin/python active/live_dashboard.py --hz 100        # static nominal rate shown in the UI
-    .venv/bin/python active/live_dashboard.py --out active/recordings \
+    .venv/bin/python active/live_dashboard.py --out active/data/recordings \
         --max-seconds 600 --video-bitrate 12
 
 Then open http://127.0.0.1:8765/ (it opens itself unless --no-browser).
+
+Picking the camera
+------------------
+The camera is chosen in the browser, not by a heuristic: the CAMERA card has a
+`Scan` button that lists the devices AVFoundation exposes right now (name, model,
+max fps) and a `connect` button that pins one by its `uniqueID`. Nothing opens
+until a device is picked, and a take refuses to start without a camera - so the
+wrong phone can never end up in a dataset. `--camera-uid <uid>` skips the click
+(`python active/camera.py --list` prints the uid), and `--camera-name` keeps the
+old substring match for scripts. Note that "scanning for nearby iPhones" is not
+something macOS lets an app do: the list is whatever the OS publishes (same Apple
+ID, phone nearby and awake).
 
 Recording
 ---------
@@ -56,6 +68,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import unquote
 
+# Layout: the .py files stay at the top of active/ so the documented commands
+# (`python active/live_dashboard.py`, ...) keep working; only non-Python assets
+# and runtime state move. Take directories:
+#
+#     active/data/recordings/<session>/     one take (see docs/recording/)
+#     active/web/                           dashboard.html + notes.html
+#
 ACTIVE_DIR = Path(__file__).resolve().parent
 LEGACY_DIR = ACTIVE_DIR.parent / "legacy"
 for _p in (ACTIVE_DIR, LEGACY_DIR):
@@ -73,12 +92,24 @@ from connect_two_devices import (  # noqa: E402
     unit_number,
 )
 import sensor_bus  # noqa: E402
-from recorder import SESSION_ROOT, SessionRecorder  # noqa: E402
+from recorder import SessionRecorder  # noqa: E402
 from orphe_core import Orphe  # noqa: E402
+from camera import CameraSource, list_cameras  # noqa: E402
+from paths import (  # noqa: E402
+    COLUMNS_PATH,
+    NOTES_PATH,
+    PAGE_PATH,
+    SESSION_ROOT,
+)
 
 DEFAULT_PORT = 8765
 DEFAULT_UNITS = 2
-DEFAULT_CAMERA_NAME = "iPhone"   # matched against the device name and model id
+# The camera is no longer auto-detected. The page has a Scan/connect picker and
+# pins one device by AVFoundation uniqueID (see camera.list_cameras). These two
+# options exist for scripts and for skipping the click: a uid beats any name, and
+# a name hint is the old substring match ("iPhone" matches `iPhone14,5`).
+DEFAULT_CAMERA_UID = None
+DEFAULT_CAMERA_NAME = None
 CAMERA_MAX_WIDTH = 960      # downscale before JPEG: the source is 1920 wide
 CAMERA_JPEG_QUALITY = 70
 # Static nominal sample rate used to scale the chart's time axis in the UI. It is
@@ -91,9 +122,6 @@ DEFAULT_NOMINAL_HZ = 200
 # encoded by AVAssetWriter - the preview's 960 px JPEG path is not involved.
 RECORD_ROOT = SESSION_ROOT
 VIDEO_BITRATE_MBPS = 12
-PAGE_PATH = ACTIVE_DIR / "dashboard.html"
-NOTES_PATH = ACTIVE_DIR / "notes.html"
-COLUMNS_PATH = ACTIVE_DIR.parent / "docs" / "recording" / "CSV_COLUMNS.md"
 MONITOR_SEC = 1.0          # main loop tick: how fast a drop is noticed
 # Per-unit reconnect backoff. A unit that is awake comes back on the first or
 # second try; one that is asleep fails forever, and hammering it only keeps the
@@ -642,11 +670,10 @@ async def device_info_task(hub):
 # --------------------------------------------------------------------------- #
 # camera
 # --------------------------------------------------------------------------- #
-# The preview backend lives in camera.py: it picks the device by name (the iPhone
-# shows up as a Continuity Camera), selects a cheap format and reopens itself if
-# frames stop arriving. OpenCV alone could not choose a device or a format.
-from camera import CameraSource  # noqa: E402
-
+# The preview backend lives in camera.py: the page picks a device by its
+# AVFoundation uniqueID (Scan -> connect), the backend selects a cheap format and
+# reopens itself if frames stop arriving. OpenCV alone could not choose a device
+# or a format. `list_cameras()` is imported at the top with the rest.
 CAMERA = None
 
 
@@ -863,6 +890,10 @@ class Handler(BaseHTTPRequestHandler):
         elif path == "/camera":
             self.send_json(CAMERA.status() if CAMERA else {"ok": False,
                                                            "error": "camera disabled"})
+        elif path == "/camera/devices":
+            self.handle_camera_devices()
+        elif path == "/camera/select":
+            self.handle_camera_select()
         elif path == "/snapshot":
             body = json.dumps(full_snapshot()).encode()
             self.send_response(200)
@@ -920,6 +951,59 @@ class Handler(BaseHTTPRequestHandler):
         if target == "camera" or (target in ("", "all") and CAMERA is not None):
             CAMERA.restart()
         self.send_json({"ok": all(r["ok"] for r in results), "results": results})
+
+    def handle_camera_devices(self):
+        """GET /camera/devices - a fresh look at what AVFoundation exposes.
+
+        Instant and side-effect free: macOS has already decided which iPhones are
+        visible (same Apple ID, nearby, awake), so this is just that list plus the
+        uid the page can pin. Nothing is opened here.
+        """
+        devices = list_cameras()
+        selected = CAMERA.target_uid if CAMERA is not None else None
+        for dev in devices:
+            dev["selected"] = dev["uid"] == selected
+        self.send_json({
+            "devices": devices,
+            "selected_uid": selected,
+            "selected_name": CAMERA.selected_name if CAMERA is not None else None,
+            "needs_selection": CAMERA.needs_selection() if CAMERA is not None else True,
+        })
+
+    def handle_camera_select(self):
+        """GET /camera/select?uid=<uniqueID>[&name=<label>] - pin or clear.
+
+        An empty uid deselects and closes the session. A uid that is not in the
+        current list is rejected instead of stored: that is the difference between
+        "the phone is asleep" (keeps retrying) and "the page is stale" (rescan).
+        """
+        query = self.path.split("?", 1)[1] if "?" in self.path else ""
+        params = {}
+        for part in query.split("&"):
+            if "=" in part:
+                key, value = part.split("=", 1)
+                params[unquote(key)] = unquote(value)
+        if CAMERA is None:
+            self.send_json({"ok": False, "error": "camera disabled (--no-camera)"})
+            return
+        uid = (params.get("uid") or "").strip()
+        name = params.get("name") or None
+        if uid:
+            present = {d["uid"]: d for d in list_cameras()}
+            if uid not in present:
+                self.send_json({"ok": False,
+                                "error": "that camera is no longer in the list - "
+                                         "press Scan again",
+                                "devices": list(present.values())})
+                return
+            name = name or present[uid]["name"]
+        CAMERA.set_target(uid or None, name)
+        print(f"  camera: {'selected ' + str(name) if uid else 'selection cleared'} "
+              f"({CAMERA.target_uid or 'none'})")
+        self.send_json({"ok": True,
+                        "selected_uid": CAMERA.target_uid,
+                        "selected_name": CAMERA.selected_name,
+                        "needs_selection": CAMERA.needs_selection()})
 
     def send_json(self, payload):
         body = json.dumps(payload).encode()
@@ -1084,6 +1168,7 @@ async def run(args):
         print("Camera preview disabled (--no-camera).")
     else:
         CAMERA = CameraSource(name_hint=args.camera_name,
+                              uid=args.camera_uid,
                               max_width=args.camera_width,
                               quality=args.camera_quality,
                               capture_width=args.camera_capture_width,
@@ -1101,8 +1186,12 @@ async def run(args):
         deadline = time.monotonic() + 6.0
         while time.monotonic() < deadline and not CAMERA.ok and CAMERA.error is None:
             await asyncio.sleep(0.25)
-        state = "open" if CAMERA.ok else (CAMERA.error or "not available")
-        print(f"  camera {state} before the sensors connect")
+        if CAMERA.needs_selection():
+            print("  camera: not selected yet - press Scan on the camera card "
+                  "and pick the device")
+        else:
+            state = "open" if CAMERA.ok else (CAMERA.error or "not available")
+            print(f"  camera {state} before the sensors connect")
 
     LOOP = asyncio.get_running_loop()
     hub = HUB = Hub(args)
@@ -1158,10 +1247,14 @@ def parse_args(argv=None):
     parser.add_argument("--hz", type=float, default=DEFAULT_NOMINAL_HZ,
                         help="static nominal sample rate shown in the UI "
                              f"(default: {DEFAULT_NOMINAL_HZ})")
+    parser.add_argument("--camera-uid", default=DEFAULT_CAMERA_UID,
+                        help="AVFoundation uniqueID of the camera to open; skips "
+                             "the Scan/connect click (list them with "
+                             "`.venv/bin/python active/camera.py --list`)")
     parser.add_argument("--camera-name", default=DEFAULT_CAMERA_NAME,
-                        help="name or model id of the camera to preview; "
-                             f"(default: {DEFAULT_CAMERA_NAME!r}, falls back to "
-                             f"the first available camera)")
+                        help="old substring match on the device name or model id "
+                             "(e.g. iPhone matches iPhone14,5); off by default - "
+                             "the page's Scan picker is the normal way to choose")
     parser.add_argument("--camera-capture-width", type=int, default=1920,
                         help="max capture format width (default: 1920)")
     parser.add_argument("--camera-capture-height", type=int, default=1080,

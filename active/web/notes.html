@@ -100,10 +100,13 @@
      ที่จัดกริดเวลาให้ตรงกับ fps ของกล้อง</p>
   <table>
     <tr><th>ส่วน</th><th>ทำอะไร</th><th>สถานะ</th></tr>
-    <tr><td><code>live_dashboard.py</code> + <code>dashboard.html</code></td>
+    <tr><td><code>live_dashboard.py</code> + <code>web/dashboard.html</code></td>
         <td>เว็บ realtime: ค่าเซนเซอร์ 2 เครื่อง + preview กล้อง</td>
         <td><span class="tag ok">ใช้งานได้</span></td></tr>
-    <tr><td><code>camera.py</code></td><td>ต่อกล้องผ่าน AVFoundation เลือกเครื่องตามชื่อ</td>
+    <tr><td><code>recorder.py</code>, <code>sensor_bus.py</code></td>
+        <td>ตัวเขียนไฟล์ take + bus ที่กระจาย sample ให้ทุกผู้ใช้</td>
+        <td><span class="tag ok">ใช้งานได้</span></td></tr>
+    <tr><td><code>camera.py</code></td><td>ต่อกล้องผ่าน AVFoundation — เลือกเครื่องเองด้วย Scan + uniqueID</td>
         <td><span class="tag ok">ได้ 1080p60</span></td></tr>
     <tr><td><code>connect_two_devices.py</code></td><td>ค้นหา + ต่อ ORPHE 2 เครื่องพร้อมกัน</td>
         <td><span class="tag ok">ใช้งานได้</span></td></tr>
@@ -112,6 +115,8 @@
     <tr><td><code>legacy/</code></td><td>โปรเจกต์ ORPHE-CORE-visdata เดิม (ใช้ <code>orphe_core.py</code> เป็น driver)</td>
         <td><span class="tag">อ้างอิง</span></td></tr>
   </table>
+  <p>แผนผังโฟลเดอร์ (โค้ดอยู่บนสุดของ <code>active/</code>, ไฟล์เว็บอยู่ใน <code>web/</code>,
+     ข้อมูลที่เขียนตอนรันอยู่ใน <code>data/</code>): ดู <code>active/README.md</code></p>
 </section>
 
 <section id="quick">
@@ -230,6 +235,19 @@
     <tr><td>ขอ 30 fps แต่ format เป็น 60</td><td class="num">60 fps (format เป็นตัวกำหนด ไม่ใช่ duration)</td></tr>
   </table>
 
+  <h3>เลือกกล้องยังไง (Scan → เลือก → เชื่อมต่อ)</h3>
+  <p>dashboard ไม่เดากล้องเองอีกแล้ว: การ์ด CAMERA มีปุ่ม <b>Scan</b> ที่อ่านรายการอุปกรณ์
+     ที่ AVFoundation เห็นตอนนั้น แล้ว dropdown ให้เลือกตาม <b>ชื่อเครื่อง</b> กด
+     <b>เชื่อมต่อ</b> แล้วมันจะปักหมุดด้วย <code>uniqueID()</code> — ชื่อซ้ำหรือเปลี่ยนชื่อทีหลังก็ไม่หลง
+     (ค่าเดียวกันใช้ได้กับ <code>--camera-uid</code> ตอนเปิดโปรแกรม)</p>
+  <p><b>ข้อจำกัดที่ต้องเข้าใจ:</b> macOS ไม่ให้แอป "ค้นหา iPhone รอบ ๆ" เอง —
+     Continuity Camera จะโผล่ในรายการก็ต่อเมื่อ iCloud เดียวกัน อยู่ใกล้ ปลดล็อกและตื่นอยู่
+     เท่านั้น รายการที่ Scan เห็นจึงเท่ากับที่ OS ยอมให้เห็น (ปกติก็คือ iPhone ของคุณ)
+     ถ้าไม่เห็นเครื่อง ให้ปลดล็อก/ปลุกเครื่องแล้วกด Scan อีกครั้ง</p>
+  <p>ถ้าไม่เลือกอะไรเลย กล้องจะ idle (ไม่เปิด session) และหน้าเว็บขึ้นว่า
+     <code>no camera selected</code> — ตั้งใจให้เป็นแบบนี้ เพื่อไม่ให้บันทึกกล้องผิดเครื่อง
+     โดยไม่รู้ตัว และการ <b>record</b> จะไม่เริ่มถ้ากล้องยังไม่พร้อม</p>
+
   <h3>สภาพจริง: 60 fps + เซนเซอร์ 2 เครื่อง พร้อมกันได้</h3>
   <p>วัดล่าสุด (dashboard เดียวกัน): กล้อง iPhone <b>1920x1080 @ 59.8–60.6 fps</b>
      ขณะ UNIT 1 = 204 Hz และ UNIT 2 = 196 Hz</p>
@@ -238,7 +256,8 @@
 
   <h3>กับดัก: AVFoundation ค้างแล้วโปรเซสเดิมมองไม่เห็น iPhone อีก</h3>
   <p>อาการ: macOS เห็น <code>L {II} S Camera</code> (โปรเซสใหม่ enumerate เจอ)
-     แต่ dashboard ยังขึ้น "requested camera 'iPhone' is not available (found: FaceTime HD Camera)"</p>
+     แต่ dashboard ยังขึ้น "selected camera 'L {II} S Camera' is not available
+     (found: FaceTime HD Camera)"</p>
   <p>สาเหตุ: device list ของ AVFoundation เป็นระดับโปรเซส — พอ session ค้าง
      (เช่น <code>startRunning()</code> ไม่ยืนพื้น) โปรเซสนั้นจะไม่เห็นอุปกรณ์อีก</p>
   <p>ทางแก้: กด <b>reconnect</b> (รีเซ็ตตัวนับ) — ถ้ายังไม่มาให้ <b>รีสตาร์ท dashboard</b>
@@ -271,7 +290,9 @@
     <tr><td><code>/notes</code></td><td>หน้านี้</td></tr>
     <tr><td><code>/events</code></td><td>SSE stream ของ snapshot เซนเซอร์</td></tr>
     <tr><td><code>/snapshot</code></td><td>JSON ก้อนเดียว (debug ด้วย curl ได้)</td></tr>
-    <tr><td><code>/camera</code></td><td>JSON สถานะกล้อง: device, width/height, fps, frames, encoded, reopens</td></tr>
+    <tr><td><code>/camera</code></td><td>JSON สถานะกล้อง: device, width/height, fps, frames, encoded, reopens, selected_uid, needs_selection</td></tr>
+    <tr><td><code>/camera/devices</code></td><td>รายการกล้องที่ AVFoundation เห็นตอนนี้ (uid, ชื่อ, model, max fps) — ใช้โดยปุ่ม Scan</td></tr>
+    <tr><td><code>/camera/select?uid=…</code></td><td>ปักหมุดกล้องตาม uniqueID (uid ว่าง = ยกเลิก/ปิดกล้อง) — ใช้โดยปุ่มเชื่อมต่อ</td></tr>
     <tr><td><code>/stream.mjpg</code></td><td>MJPEG preview (ใช้กับ <code>&lt;img&gt;</code> ได้ตรง ๆ)</td></tr>
     <tr><td><code>/frame.jpg</code></td><td>ภาพนิ่งล่าสุด</td></tr>
     <tr><td><code>/config</code></td><td>JSON: <code>nominal_hz</code>, <code>expected_units</code></td></tr>
@@ -280,7 +301,7 @@
 
 <section id="record">
   <h2>ไฟล์ที่บันทึก (<code>record_session.py</code>)</h2>
-<pre><code>recordings/&lt;YYYYmmdd-HHMMSS&gt;/
+<pre><code>active/data/recordings/&lt;YYYYmmdd-HHMMSS&gt;/
     meta.json            fps, wall_clock_start/end, units, LR, battery, ranges, interp
     unit_1_raw.csv       ทุก sample: seq, serial, sample_in_packet, packet_ms, device_ms, host_ms, acc, gyro, quat
     unit_2_raw.csv
@@ -312,7 +333,9 @@
     <tr><th>flag</th><th>ความหมาย</th></tr>
     <tr><td><code>-n, --expected</code></td><td>จำนวนเครื่องที่คาด (default 2)</td></tr>
     <tr><td><code>-p, --port</code></td><td>พอร์ต HTTP (default 8765)</td></tr>
-    <tr><td><code>--camera-name</code></td><td>ชื่อ/model ของกล้อง (default <code>iPhone</code>)</td></tr>
+    <tr><td><code>--camera-uid</code></td><td>uniqueID ของกล้องที่จะเปิด — ข้ามการกด Scan/เชื่อมต่อ (ดูรายการด้วย <code>active/camera.py --list</code>)</td></tr>
+    <tr><td><code>--camera-name</code></td><td>โหมดเดิม: match ชื่อ/model แบบ substring (ปิดไว้โดยปกติ — ใช้ Scan แทน)</td></tr>
+    <tr><td><code>--camera-fallback</code></td><td>ถ้ากล้องที่เลือกหายไป ให้ใช้ตัวแรกที่เจอแทน (ปกติคือไม่ยอมสลับ)</td></tr>
     <tr><td><code>--camera-capture-width/height</code></td><td>เพดาน format ที่ขอ (default 1920x1080)</td></tr>
     <tr><td><code>--camera-fps</code></td><td>fps ที่ขอจากกล้อง (default 60)</td></tr>
     <tr><td><code>--camera-preview-fps</code></td><td>อัตรา encode JPEG ลงเว็บ (default 30)</td></tr>
@@ -330,7 +353,7 @@
     <tr><td><code>--fps</code></td><td>fps ของกริดขาออก (default 60 = กล้อง iPhone 13)</td></tr>
     <tr><td><code>--seconds</code></td><td>ความยาวที่บันทึก (default 10)</td></tr>
     <tr><td><code>--units</code></td><td>จำนวนเครื่อง (default 2)</td></tr>
-    <tr><td><code>--out</code></td><td>โฟลเดอร์ขาออก (default <code>recordings/</code>)</td></tr>
+    <tr><td><code>--out</code></td><td>โฟลเดอร์ขาออก (default <code>active/data/recordings/</code>)</td></tr>
     <tr><td><code>--sync-flash</code></td><td>กระพริบ LED ก่อนเริ่ม (จุด sync วิดีโอ)</td></tr>
     <tr><td><code>--interp</code></td><td><code>linear</code> | <code>nearest</code></td></tr>
     <tr><td><code>--tolerance</code></td><td>ระยะห่างสูงสุดถึง sample จริง (หน่วยเฟรม, default 0.5)</td></tr>

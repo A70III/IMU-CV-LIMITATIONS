@@ -48,10 +48,13 @@ from pathlib import Path
 
 # orphe_core.py is the driver from the original ORPHE-CORE-visdata project; it
 # lives under legacy/ so the old scripts stay runnable in place. Reuse it rather
-# than forking a copy.
-LEGACY_DIR = Path(__file__).resolve().parent.parent / "legacy"
-if str(LEGACY_DIR) not in sys.path:
-    sys.path.insert(0, str(LEGACY_DIR))
+# than forking a copy. active/ goes on the path too, for the local modules
+# (`paths`, `sensor_bus`, ...) when this file is imported from somewhere else.
+ACTIVE_DIR = Path(__file__).resolve().parent
+LEGACY_DIR = ACTIVE_DIR.parent / "legacy"
+for _p in (ACTIVE_DIR, LEGACY_DIR):
+    if str(_p) not in sys.path:
+        sys.path.insert(0, str(_p))
 
 from bleak import BleakClient, BleakScanner  # noqa: E402
 from bleak.exc import BleakBluetoothNotAvailableError  # noqa: E402
@@ -62,7 +65,9 @@ from orphe_core import CHARACTERISTIC_DEVICE_INFORMATION_UUID, Orphe  # noqa: E4
 # tolerant of other CR-series firmware revisions.
 NAME_KEYWORD = "CR-"
 
-CACHE_PATH = Path(__file__).with_name("orphe_devices.json")  # local, gitignored
+# Layout: .py stays at the top of active/ (documented commands keep working); the
+# scan cache lives under active/data/ (gitignored) - see paths.py.
+from paths import DEVICE_CACHE as CACHE_PATH  # noqa: E402
 
 # bleak's own connect timeout (10 s on CoreBluetooth). It must be allowed to
 # expire on its own: on timeout the backend cancels the pending
@@ -158,6 +163,7 @@ def save_cache(devices):
         for addr, meta in devices.items()
     }
     try:
+        CACHE_PATH.parent.mkdir(parents=True, exist_ok=True)
         CACHE_PATH.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n")
     except OSError as exc:
         print(f"  ! could not write cache {CACHE_PATH.name}: {exc}")

@@ -117,6 +117,16 @@
             border-bottom: 1px solid #ffcecb; word-break: break-all; }
   .recbar.ok { background: #f0fff4; color: #116329; border-color: #c6efcd; }
   .recbar b { font-weight: 600; }
+  /* camera picker: scan -> choose -> connect */
+  .pickrow { display: flex; align-items: center; gap: 6px; flex-wrap: wrap;
+             margin: 0 0 9px; }
+  .pickrow select { flex: 1 1 190px; min-width: 0; padding: 4px 6px;
+                    font: 12px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace;
+                    border: 1px solid #d0d7de; border-radius: 6px;
+                    background: #fff; color: #1f2328; }
+  .pickrow select:disabled { background: #f6f8fa; color: #8c959f; }
+  .pickrow .note { font-size: 11px; color: #6e7781; }
+  .pickrow .note.warn { color: #cf222e; }
 </style>
 </head>
 <body>
@@ -158,6 +168,14 @@
       </div>
     </div>
     <div class="body">
+      <div class="pickrow">
+        <button class="btn small" id="cam-scan" type="button">Scan</button>
+        <select id="cam-pick" title="เลือกกล้องที่จะใช้ แล้วกดเชื่อมต่อ">
+          <option value="">— ยังไม่ได้เลือกกล้อง —</option>
+        </select>
+        <button class="btn small" id="cam-connect" type="button">เชื่อมต่อ</button>
+        <span class="note" id="cam-pick-note">ยังไม่ได้เลือกกล้อง</span>
+      </div>
       <div class="camstats">
         <span>capture <b id="cam-measured">—</b></span>
         <span>frames <b id="cam-count">0</b></span>
@@ -540,10 +558,13 @@ function pollCamera() {
       if (!c.ok) {
         camImg.style.display = 'none';
         camHint.style.display = 'flex';
-        camHint.textContent = 'กล้องยังไม่พร้อม';
+        camHint.textContent = c.needs_selection
+          ? 'ยังไม่ได้เลือกกล้อง — กด Scan แล้วเลือกเครื่อง'
+          : 'กล้องยังไม่พร้อม';
         camErr.style.display = 'block';
         camErr.textContent = c.error || 'camera not available';
-        document.getElementById('cam-title').textContent = 'not available';
+        document.getElementById('cam-title').textContent = c.needs_selection
+          ? 'no camera selected' : 'not available';
         return;
       }
       camFps = c.fps;
@@ -576,6 +597,95 @@ function pollCamera() {
     })
     .catch(() => {});
 }
+
+// ---- camera picker -------------------------------------------------------
+// Scan re-reads the device list AVFoundation exposes (macOS decides which iPhones
+// are in it: same Apple ID, nearby, awake - an app cannot discover a phone the OS
+// does not publish), then "เชื่อมต่อ" pins one by uniqueID. Nothing opens until a
+// device is picked, so the wrong phone can never end up in a take.
+const camScan = document.getElementById('cam-scan');
+const camPick = document.getElementById('cam-pick');
+const camConnect = document.getElementById('cam-connect');
+const camPickNote = document.getElementById('cam-pick-note');
+
+function describeCamera(d) {
+  const bits = [];
+  if (d.iphone) bits.push('iPhone');
+  else if (d.external) bits.push('external');
+  else bits.push('built-in');
+  if (d.model && d.model !== d.name) bits.push(d.model);
+  if (d.max_fps) bits.push(`${d.max_width}x${d.max_height}@${Math.round(d.max_fps)} max`);
+  return `${d.name}  —  ${bits.join(' · ')}`;
+}
+
+function setPickNote(text, warn) {
+  camPickNote.textContent = text;
+  camPickNote.className = warn ? 'note warn' : 'note';
+}
+
+function scanCameras() {
+  camScan.disabled = true;
+  camScan.textContent = 'scanning…';
+  fetch('/camera/devices')
+    .then((r) => r.json())
+    .then((res) => {
+      camPick.innerHTML = '';
+      if (!res.devices.length) {
+        camPick.innerHTML = '<option value="">ไม่พบกล้องเลย</option>';
+        camPick.disabled = true;
+        setPickNote('ไม่พบอุปกรณ์ — ปลดล็อก iPhone / ปลุกให้ตื่น แล้วกด Scan อีกครั้ง', true);
+        return;
+      }
+      camPick.disabled = false;
+      const none = document.createElement('option');
+      none.value = '';
+      none.textContent = '— ไม่ใช้กล้อง (ปิด preview) —';
+      camPick.appendChild(none);
+      for (const d of res.devices) {
+        const o = document.createElement('option');
+        o.value = d.uid;
+        o.textContent = describeCamera(d);
+        o.selected = !!d.selected;
+        camPick.appendChild(o);
+      }
+      if (!res.selected_uid) camPick.value = '';
+      setPickNote(res.selected_uid
+        ? `กำลังใช้: ${res.selected_name || res.selected_uid}`
+        : `${res.devices.length} อุปกรณ์ — เลือกแล้วกดเชื่อมต่อ`);
+    })
+    .catch(() => setPickNote('scan ไม่สำเร็จ', true))
+    .finally(() => { camScan.disabled = false; camScan.textContent = 'Scan'; });
+}
+
+camScan.addEventListener('click', scanCameras);
+
+camConnect.addEventListener('click', () => {
+  const uid = camPick.value;
+  camConnect.disabled = true;
+  camConnect.textContent = '…';
+  // No name in the query: the server labels the pick from its own fresh list, so
+  // a renamed phone cannot be recorded under a stale label.
+  fetch('/camera/select?uid=' + encodeURIComponent(uid))
+    .then((r) => r.json())
+    .then((res) => {
+      if (!res.ok) { setPickNote(res.error || 'เลือกไม่สำเร็จ', true); return; }
+      setPickNote(uid ? 'เชื่อมต่อแล้ว — รอภาพ…' : 'ยกเลิกการเลือกแล้ว');
+      camImg.style.display = 'none';
+      camHint.style.display = 'flex';
+      camHint.textContent = uid ? 'กำลังเปิดกล้อง…' : 'ยังไม่ได้เลือกกล้อง';
+      camLastFrames = -1;
+      startCameraStream();
+      setTimeout(pollCamera, 700);
+    })
+    .catch(() => setPickNote('เลือกไม่สำเร็จ', true))
+    .finally(() => {
+      camConnect.disabled = false;
+      camConnect.textContent = 'เชื่อมต่อ';
+    });
+});
+
+// Fill the list on load so the choice is visible without hunting for a button.
+scanCameras();
 
 startCameraStream();
 pollCamera();

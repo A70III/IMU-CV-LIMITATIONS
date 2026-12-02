@@ -14,14 +14,21 @@ Two ORPHE CORE units on the bench, both driven over BLE.
 ```
 
 ### `active/`
-Live code. Everything here is expected to run.
+Live code. Everything here is expected to run. See **[active/README.md](active/README.md)**
+for the directory map (code at the top, web assets in `web/`, runtime state in `data/`).
 
 | file | what it does |
 |---|---|
 | `connect_two_devices.py` | discover both ORPHE units, connect them concurrently, identify each one |
-| `live_dashboard.py` | local web dashboard server — streams both units' acc / gyro / quat plus device info (SSE, stdlib only) and an MJPEG camera preview |
-| `dashboard.html` | the dashboard page itself; edit and reload, no restart |
+| `live_dashboard.py` | local web dashboard server — streams both units' acc / gyro / quat plus device info (SSE, stdlib only) and a camera preview |
+| `camera.py` | AVFoundation camera backend: device list, selection, format, preview + recording tap |
+| `recorder.py` | writes one take: IMU CSVs, raw BLE packets, H.264 MP4 |
+| `sensor_bus.py` | fan-out of the single `orphe_core` callback slot to every consumer |
 | `record_session.py` | record both units and resample them onto a camera-fps grid (for IMU+video work) |
+| `paths.py` | the only place that knows the directory layout (`data/`, `web/`, take root) |
+| `web/dashboard.html` | the dashboard page itself; edit and reload, no restart |
+| `web/notes.html` | `/notes` — limitations, flags, endpoints |
+| `data/` | gitignored: `recordings/` takes + `orphe_devices.json` BLE cache |
 
 ### `legacy/`
 A copy of the upstream [ORPHE-CORE-visdata](https://github.com/Raririn01/ORPHE-CORE-visdata)

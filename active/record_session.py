@@ -73,6 +73,7 @@ from connect_two_devices import (  # noqa: E402
     unit_number,
 )
 from orphe_core import Orphe  # noqa: E402
+from paths import SESSION_ROOT  # noqa: E402   one take root for every writer
 
 # `serial` = the unit's packet counter (v3 only; 0 for v2 frames),
 # `sample_in_packet` = index within that packet (0-3 for v3, always 0 for v2).
@@ -568,8 +569,9 @@ def parse_args(argv=None):
                         help="recording length in seconds (default: 10)")
     parser.add_argument("--units", type=int, default=2,
                         help="how many units to record (default: 2)")
-    parser.add_argument("--out", default="recordings",
-                        help="output directory (default: recordings/)")
+    parser.add_argument("--out", default=str(SESSION_ROOT),
+                        help="output directory for a new take "
+                             f"(default: {SESSION_ROOT})")
     parser.add_argument("--sync-flash", action="store_true",
                         help="blink both LEDs before recording as a video sync marker")
     parser.add_argument("--interp", choices=("linear", "nearest"), default="linear",
