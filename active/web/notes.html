@@ -235,18 +235,24 @@
     <tr><td>ขอ 30 fps แต่ format เป็น 60</td><td class="num">60 fps (format เป็นตัวกำหนด ไม่ใช่ duration)</td></tr>
   </table>
 
-  <h3>เลือกกล้องยังไง (Scan → เลือก → เชื่อมต่อ)</h3>
+  <h3>เลือกกล้องยังไง (Scan → เลือก → เชื่อมต่อ) และปิดยังไง</h3>
   <p>dashboard ไม่เดากล้องเองอีกแล้ว: การ์ด CAMERA มีปุ่ม <b>Scan</b> ที่อ่านรายการอุปกรณ์
      ที่ AVFoundation เห็นตอนนั้น แล้ว dropdown ให้เลือกตาม <b>ชื่อเครื่อง</b> กด
      <b>เชื่อมต่อ</b> แล้วมันจะปักหมุดด้วย <code>uniqueID()</code> — ชื่อซ้ำหรือเปลี่ยนชื่อทีหลังก็ไม่หลง
      (ค่าเดียวกันใช้ได้กับ <code>--camera-uid</code> ตอนเปิดโปรแกรม)</p>
+  <p><b>ไม่มีอะไรเปิดเองตอนเปิดโปรแกรม:</b> หน้าเว็บเริ่มแบบว่าง (ไม่สแกน ไม่เปิด session)
+     จนกว่าจะกด <b>Scan</b> และ <b>เชื่อมต่อ</b> เอง — ถ้าอยากให้เปิดตอนสตาร์ท
+     (สำหรับสคริปต์) ให้เพิ่ม <code>--camera-autoconnect</code> คู่กับ <code>--camera-uid</code></p>
+  <p>ปุ่ม <b>ตัดการเชื่อมต่อ</b> = ปิด session ของกล้องจริง ๆ (ไม่กินวิทยุ ไม่กิน CPU
+     ในการ encode) แต่ <b>จำกล้องที่เลือกไว้</b> — กด <b>เชื่อมต่อ</b> กลับได้ทันทีโดยไม่ต้อง
+     Scan ใหม่ ระหว่างที่อัด take อยู่จะ <b>ปิดไม่ได้</b> (วิดีโอของ take จะขาดกลางทาง)</p>
   <p><b>ข้อจำกัดที่ต้องเข้าใจ:</b> macOS ไม่ให้แอป "ค้นหา iPhone รอบ ๆ" เอง —
      Continuity Camera จะโผล่ในรายการก็ต่อเมื่อ iCloud เดียวกัน อยู่ใกล้ ปลดล็อกและตื่นอยู่
      เท่านั้น รายการที่ Scan เห็นจึงเท่ากับที่ OS ยอมให้เห็น (ปกติก็คือ iPhone ของคุณ)
      ถ้าไม่เห็นเครื่อง ให้ปลดล็อก/ปลุกเครื่องแล้วกด Scan อีกครั้ง</p>
-  <p>ถ้าไม่เลือกอะไรเลย กล้องจะ idle (ไม่เปิด session) และหน้าเว็บขึ้นว่า
-     <code>no camera selected</code> — ตั้งใจให้เป็นแบบนี้ เพื่อไม่ให้บันทึกกล้องผิดเครื่อง
-     โดยไม่รู้ตัว และการ <b>record</b> จะไม่เริ่มถ้ากล้องยังไม่พร้อม</p>
+  <p>ถ้าไม่เลือกอะไรเลย (หรือกดตัดการเชื่อมต่อ) กล้องจะ idle (ไม่เปิด session) และหน้าเว็บขึ้นว่า
+     <code>disconnected</code> / <code>no camera selected</code> — ตั้งใจให้เป็นแบบนี้
+     เพื่อไม่ให้บันทึกกล้องผิดเครื่องโดยไม่รู้ตัว และการ <b>record</b> จะไม่เริ่มถ้ากล้องยังไม่พร้อม</p>
 
   <h3>สภาพจริง: 60 fps + เซนเซอร์ 2 เครื่อง พร้อมกันได้</h3>
   <p>วัดล่าสุด (dashboard เดียวกัน): กล้อง iPhone <b>1920x1080 @ 59.8–60.6 fps</b>
@@ -346,9 +352,11 @@
     <tr><td><code>/notes</code></td><td>หน้านี้</td></tr>
     <tr><td><code>/events</code></td><td>SSE stream ของ snapshot เซนเซอร์</td></tr>
     <tr><td><code>/snapshot</code></td><td>JSON ก้อนเดียว (debug ด้วย curl ได้)</td></tr>
-    <tr><td><code>/camera</code></td><td>JSON สถานะกล้อง: device, width/height, fps, frames, encoded, reopens, selected_uid, needs_selection</td></tr>
+    <tr><td><code>/camera</code></td><td>JSON สถานะกล้อง: device, width/height, fps, frames, encoded, reopens, selected_uid, needs_selection, <code>connected</code> (อนุญาตให้เปิดอยู่ไหม), hint</td></tr>
     <tr><td><code>/camera/devices</code></td><td>รายการกล้องที่ AVFoundation เห็นตอนนี้ (uid, ชื่อ, model, max fps) — ใช้โดยปุ่ม Scan</td></tr>
-    <tr><td><code>/camera/select?uid=…</code></td><td>ปักหมุดกล้องตาม uniqueID (uid ว่าง = ยกเลิก/ปิดกล้อง) — ใช้โดยปุ่มเชื่อมต่อ</td></tr>
+    <tr><td><code>/camera/select?uid=…</code></td><td>ปักหมุดกล้องตาม uniqueID <b>และเปิดเลย</b> (uid ว่าง = ยกเลิก/ปิดกล้อง) — ใช้โดยปุ่มเชื่อมต่อ</td></tr>
+    <tr><td><code>/camera/connect</code></td><td>เปิดกล้องที่ปักหมุดไว้ (หลังกดตัดการเชื่อมต่อ ไม่ต้อง Scan ใหม่)</td></tr>
+    <tr><td><code>/camera/disconnect</code></td><td>ปิด session ของกล้อง แต่ยังจำเครื่องที่เลือกไว้ (ปฏิเสธถ้ากำลังอัด take)</td></tr>
     <tr><td><code>/relative</code></td><td>มุมระหว่าง 2 เครื่อง: total, signed, axis, scatter, gravity, drift, ages</td></tr>
     <tr><td><code>/relative/tare</code></td><td>ใช้ท่าปัจจุบันเป็นจุดอ้างอิง (ท่าเหยียดตรง)</td></tr>
     <tr><td><code>/relative/reset</code></td><td>ล้างจุดอ้างอิง + ประวัติการขยับ</td></tr>
@@ -396,7 +404,8 @@
     <tr><th>flag</th><th>ความหมาย</th></tr>
     <tr><td><code>-n, --expected</code></td><td>จำนวนเครื่องที่คาด (default 2)</td></tr>
     <tr><td><code>-p, --port</code></td><td>พอร์ต HTTP (default 8765)</td></tr>
-    <tr><td><code>--camera-uid</code></td><td>uniqueID ของกล้องที่จะเปิด — ข้ามการกด Scan/เชื่อมต่อ (ดูรายการด้วย <code>active/camera.py --list</code>)</td></tr>
+    <tr><td><code>--camera-uid</code></td><td>uniqueID ของกล้องที่จะ<b>ปักหมุด</b> (ไม่เปิดเอง — ต้องกดเชื่อมต่อ หรือเพิ่ม <code>--camera-autoconnect</code>) (<code>active/camera.py --list</code>)</td></tr>
+    <tr><td><code>--camera-autoconnect</code></td><td>เปิดกล้องที่ปักหมุดตอนสตาร์ท (ปกติ: ปิดรอจนกว่าจะกดเชื่อมต่อ) — สำหรับสคริปต์</td></tr>
     <tr><td><code>--camera-name</code></td><td>โหมดเดิม: match ชื่อ/model แบบ substring (ปิดไว้โดยปกติ — ใช้ Scan แทน)</td></tr>
     <tr><td><code>--camera-fallback</code></td><td>ถ้ากล้องที่เลือกหายไป ให้ใช้ตัวแรกที่เจอแทน (ปกติคือไม่ยอมสลับ)</td></tr>
     <tr><td><code>--camera-capture-width/height</code></td><td>เพดาน format ที่ขอ (default 1920x1080)</td></tr>

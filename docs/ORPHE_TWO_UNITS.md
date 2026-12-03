@@ -501,6 +501,8 @@ pyobjc-framework-AVFoundation   # อ่าน/ตั้ง format กล้อ�
   หรือ `--camera-uid`); ชื่อเครื่องแสดงให้เลือก แต่ไม่ใช้ตัดสินใจ
   — ถ้าไม่เลือกอะไรเลย กล้องจะ idle ไม่เปิด session (กันบันทึกผิดเครื่อง)
   `--camera-name iPhone` (match `iPhone14,5`) ยังมีไว้สำหรับสคริปต์
+- **ไม่มีอะไรเปิดเองตอนสตาร์ท**: `--camera-uid` แค่ปักหมุด ต้องกดเชื่อมต่อ (หรือเพิ่ม
+  `--camera-autoconnect`) และปุ่มตัดการเชื่อมต่อปิด session ได้โดยไม่ลืมเครื่องที่เลือก
 - "Scan" ไม่ใช่การยิง BLE หา iPhone รอบ ๆ (macOS ไม่ให้แอปทำ): มันอ่านรายการ
   Continuity Camera ที่ OS ยอมเปิดให้ ณ ตอนนั้น การเลือกจึงเป็นของผู้ใช้ ไม่ใช่ heuristic
 - เลือก format ตาม `--camera-capture-width` (default 1280) — **ต้องสั่ง `setActiveFormat` หลัง `startRunning()`**

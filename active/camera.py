@@ -16,6 +16,11 @@ What this gives instead
   `uniqueID()`. Nothing is opened until something is picked, so a stray iPhone or
   the built-in camera can never be recorded by accident. A `name_hint` ("iPhone"
   matches `iPhone14,5`) is kept for scripts and `python camera.py [hint]`.
+* **opening is a decision, not a side effect**: `connect` / `disconnect` are
+  separate from the pin. The dashboard starts with the camera closed (nothing is
+  opened until somebody presses เชื่อมต่อ) and the page's ตัดการเชื่อมต่อ button
+  closes the AVFoundation session again while *keeping* the pinned uid, so
+  reconnecting is one click and never a re-scan.
 * explicit format selection, capped at `capture_width` (1280 by default) which
   is a lot cheaper to decode than 1080p.
 * the device's presentation timestamp for every frame, kept in `status()`, which
@@ -71,6 +76,9 @@ VIDEO_KEYFRAME_INTERVAL = 60   # one keyframe per second at 60 fps
 # guess, so this text is the only thing standing between you and the wrong phone.
 NO_SELECTION_ERROR = ("no camera selected - press Scan on the camera card, then "
                      "pick the device and press connect")
+# Not an error: the human closed the camera on purpose, so the page shows a calm
+# hint instead of a red warning. `ok` is False and `connected` is False.
+DISCONNECTED_HINT = "camera disconnected - press เชื่อมต่อ on the camera card"
 
 FRAME_WATCHDOG_SEC = 3.0     # no frames for this long -> reopen the device
 OPEN_TIMEOUT_SEC = 8.0       # no first frame after opening -> report an error
@@ -399,12 +407,17 @@ class CameraSource:
     def __init__(self, name_hint=None, max_width=960, quality=70,
                  capture_width=1920, capture_height=1080, fps=TARGET_FPS,
                  preview_fps=PREVIEW_FPS, allow_fallback=False,
-                 video_bitrate=VIDEO_BITRATE, uid=None):
+                 video_bitrate=VIDEO_BITRATE, uid=None, connect=True):
         self.name_hint = name_hint
         # Pinned by the UI (`set_target`): the AVFoundation uniqueID of the one
         # device we are allowed to open. None means "nothing chosen yet".
         self.target_uid = (uid or None)
         self.selected_name = None
+        # The human's intent, kept apart from the pin: pinning says *which*
+        # device, `want_open` says *whether* we may open it. `connect=False`
+        # (the dashboard default) means the process starts with the camera closed
+        # even when a uid was given on the command line.
+        self.want_open = bool(connect)
         self.max_width = max_width
         self.quality = quality
         self.capture_width = capture_width
@@ -419,7 +432,7 @@ class CameraSource:
         self.available = []
 
         self.ok = False
-        self.error = None if not self.needs_selection() else NO_SELECTION_ERROR
+        self.error = self._idle_error()
         self.device_name = None
         self.width = 0
         self.height = 0
@@ -454,6 +467,12 @@ class CameraSource:
         self._queue = None
 
     # -- public API -------------------------------------------------------- #
+    def _idle_error(self):
+        """What the page should say while no session is open."""
+        if not self.want_open:
+            return None
+        return None if not self.needs_selection() else NO_SELECTION_ERROR
+
     def start(self):
         self._thread = threading.Thread(target=self._run, name="camera", daemon=True)
         self._thread.start()
@@ -466,12 +485,51 @@ class CameraSource:
             self._thread.join(timeout=4.0)
 
     def restart(self):
-        """Ask the worker to drop the session and open the device again."""
+        """Drop the session and open the device again.
+
+        Returns False when the camera is deliberately closed: reopening a camera
+        nobody asked for is exactly the behaviour `disconnect` exists to stop.
+        """
+        if not self.want_open:
+            return False
         self._reopen_times.clear()   # an explicit request resets the give-up counter
-        self.error = None if not self.needs_selection() else NO_SELECTION_ERROR
+        self.error = self._idle_error()
         self._force_reopen = True
         with self._lock:
             self._wakeup.notify_all()
+        return True
+
+    def connect(self):
+        """Open the pinned camera (`POST`-free: GET /camera/connect).
+
+        A pin is not required first - the caller gets `needs_selection` back and
+        the page says "press Scan". Nothing is guessed.
+        """
+        self.want_open = True
+        self.error = self._idle_error()
+        self._reopen_times.clear()
+        self._force_reopen = True
+        with self._lock:
+            self._wakeup.notify_all()
+        print("  camera: connected" if not self.needs_selection()
+              else "  camera: connect requested, but no device is selected")
+        return self.status()
+
+    def disconnect(self):
+        """Close the session and stay closed until `connect()`.
+
+        The pinned uid/name survive: disconnecting is "stop using the camera",
+        not "forget which one". The worker thread does the actual teardown, so
+        this only sets intent and wakes it (no AVFoundation calls from the HTTP
+        thread).
+        """
+        self.want_open = False
+        self.error = None
+        self._force_reopen = True
+        with self._lock:
+            self._wakeup.notify_all()
+        print(f"  camera: disconnected ({self.selected_name or 'session closed'})")
+        return self.status()
 
     # -- selection --------------------------------------------------------- #
     def needs_selection(self):
@@ -491,8 +549,11 @@ class CameraSource:
         self.target_uid = uid
         self.name_hint = None          # an explicit pick beats any CLI hint
         self.selected_name = name or self.selected_name
+        # Picking a device is also the request to use it; clearing the pick closes
+        # the session again (`/camera/select?uid=` with an empty uid).
+        self.want_open = bool(uid)
         self._reopen_times.clear()
-        self.error = None if uid else NO_SELECTION_ERROR
+        self.error = self._idle_error()
         if changed or not uid:
             self._force_reopen = True
         with self._lock:
@@ -513,6 +574,11 @@ class CameraSource:
             "selected_uid": self.target_uid,
             "selected_name": self.selected_name,
             "needs_selection": self.needs_selection(),
+            # Intent, not evidence: True while the camera is allowed to be open.
+            # `ok` is the evidence (frames are actually arriving).
+            "connected": self.want_open,
+            # One sentence the page can print as-is; None while it is open.
+            "hint": None if self.want_open else DISCONNECTED_HINT,
             "matched": self.matched,
             "available": self.available,
             "width": self.width,
@@ -574,11 +640,20 @@ class CameraSource:
         while not self._stop.is_set():
             if self._force_reopen:
                 self._force_reopen = False
-                print("  camera: restart requested")
+                if self.want_open:
+                    print("  camera: restart requested" if self._session is not None
+                          else "  camera: opening")
+                else:
+                    print("  camera: closing the session (disconnected)")
                 self._close()
                 self._stop.wait(0.5)
                 continue
             if self._session is None:
+                if not self.want_open:
+                    # Deliberately closed: sit idle instead of enumerating the
+                    # device list. connect()/set_target() wakes us.
+                    self._stop.wait(0.5)
+                    continue
                 if self.needs_selection():
                     # Nothing picked yet: sit idle instead of enumerating the device
                     # list every 2 s. set_target() flips _force_reopen and wakes us.

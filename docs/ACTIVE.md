@@ -119,6 +119,13 @@ dashboard คิดจากอะไร** ตัวเลขทุกตัว�
 - เลือกอุปกรณ์ด้วย **`uniqueID`** ที่ผู้ใช้เลือกเอง (ปุ่ม Scan → dropdown → เชื่อมต่อ)
   ไม่มีการเดาจากชื่ออีก — และ **ไม่เปิดอะไรเลยถ้ายังไม่เลือก**
   (`list_cameras()` = รายการที่ AVFoundation เห็น ณ ตอนนั้น; แอปสแกนหา iPhone เองไม่ได้)
+- **การเปิดคือการตัดสินใจ ไม่ใช่ผลข้างเคียง**: `want_open` (เจตนา) แยกจาก `target_uid`
+  (เครื่องไหน) — โปรเซสเริ่มต้นด้วยกล้อง**ปิด**เสมอ (`--camera-autoconnect` คือ opt-in
+  สำหรับสคริปต์) และปุ่ม **ตัดการเชื่อมต่อ** ปิด session จริงแต่ **จำ uid ไว้**
+  → `เชื่อมต่อ` เปิดกลับได้ในคลิกเดียวโดยไม่ต้อง Scan ใหม่
+  (ระหว่างอัด take ปิดไม่ได้ — วิดีโอจะขาดกลาง take)
+- สถานะใน `/camera`: `connected` = เจตนา (อนุญาตให้เปิด), `ok` = หลักฐาน (มีเฟรมจริง)
+  สองอันนี้ไม่เหมือนกัน: กล้องอาจ `connected` แต่ `ok=false` ตอนกำลังเปิด/เครื่องหลับ
 - **ลำดับการเรียกคือหัวใจของ 60 fps**: `startRunning()` **ก่อน** แล้วค่อย
   `setActiveFormat` + frame durations (ทำก่อนจะถูก session ทับ → 30 fps)
   หลังสลับต้องรอ ~0.5 s ให้ renegotiate
@@ -187,7 +194,8 @@ dashboard คิดจากอะไร** ตัวเลขทุกตัว�
 | `/events` | SSE snapshot (sensors + record + relative) |
 | `/snapshot`, `/config`, `/camera` | JSON debug |
 | `/frame.jpg`, `/stream.mjpg` | JPEG ล่าสุด / MJPEG |
-| `/camera/devices`, `/camera/select?uid=` | Scan / ปักหมุดกล้อง |
+| `/camera/devices`, `/camera/select?uid=` | Scan / ปักหมุดกล้อง **และเปิด** |
+| `/camera/connect`, `/camera/disconnect` | เปิดกล้องที่ปักหมุดไว้ / ปิด session โดยยังจำเครื่อง |
 | `/relative`, `/relative/tare`, `/relative/reset` | มุมระหว่างเครื่อง (§4) |
 | `/reconnect?target=unit_1\|unit_2\|camera\|all` | ต่อใหม่ |
 | `/record/start`, `/record/stop`, `/record/status` | take |

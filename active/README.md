@@ -49,6 +49,8 @@ Two rules keep the layout honest:
 
 ```bash
 .venv/bin/python active/live_dashboard.py          # http://127.0.0.1:8765/
+.venv/bin/python active/live_dashboard.py --camera-uid <uid> --camera-autoconnect
+                                                   # pin + open the camera at startup
 .venv/bin/python active/camera.py --list           # what cameras macOS exposes
 .venv/bin/python active/connect_two_devices.py --identify
 .venv/bin/python active/record_session.py --fps 60 --seconds 20
@@ -57,6 +59,10 @@ Two rules keep the layout honest:
 Takes land in `active/data/recordings/`; the dashboard's `--out` flag moves that.
 The column-by-column reference is `docs/recording/CSV_COLUMNS.md`, and the
 limitations that cost real debugging time are in `web/notes.html` (`/notes`).
+
+The camera starts **closed**: nothing is opened (and no device list is read) until
+you press Scan → เชื่อมต่อ on the camera card. `ตัดการเชื่อมต่อ` closes the session
+again but remembers the device, so reconnecting is one click.
 
 ## Which file do I edit?
 

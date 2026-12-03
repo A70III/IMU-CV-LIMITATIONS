@@ -27,7 +27,12 @@ The camera is chosen in the browser, not by a heuristic: the CAMERA card has a
 `Scan` button that lists the devices AVFoundation exposes right now (name, model,
 max fps) and a `connect` button that pins one by its `uniqueID`. Nothing opens
 until a device is picked, and a take refuses to start without a camera - so the
-wrong phone can never end up in a dataset. `--camera-uid <uid>` skips the click
+wrong phone can never end up in a dataset.
+
+Opening is explicit twice over: the process starts with **no session open at all**
+(`--camera-autoconnect` is the opt-in that opens at startup), and `ตัดการเชื่อมต่อ`
+closes the session again while keeping the pinned device, so `เชื่อมต่อ` reopens it
+without a re-scan. `--camera-uid <uid>` pins without opening
 (`python active/camera.py --list` prints the uid), and `--camera-name` keeps the
 old substring match for scripts. Note that "scanning for nearby iPhones" is not
 something macOS lets an app do: the list is whatever the OS publishes (same Apple
@@ -115,8 +120,12 @@ DEFAULT_UNITS = 2
 # pins one device by AVFoundation uniqueID (see camera.list_cameras). These two
 # options exist for scripts and for skipping the click: a uid beats any name, and
 # a name hint is the old substring match ("iPhone" matches `iPhone14,5`).
+# A uid/hint only *pins* the device: opening it is a separate decision, made by
+# the page (เชื่อมต่อ) or by `--camera-autoconnect` for scripts that must not wait
+# for a click. Nothing touches AVFoundation at startup otherwise.
 DEFAULT_CAMERA_UID = None
 DEFAULT_CAMERA_NAME = None
+CAMERA_AUTOCONNECT = False
 CAMERA_MAX_WIDTH = 960      # downscale before JPEG: the source is 1920 wide
 CAMERA_JPEG_QUALITY = 70
 # Static nominal sample rate used to scale the chart's time axis in the UI. It is
@@ -837,7 +846,11 @@ class Hub:
         # Deliberately not keyed on the measured fps: scanning is what pushes the
         # camera down to ~30, so "only throttle once we see 40+" never triggers -
         # the scan keeps the measurement below the threshold forever.
-        return CAMERA is not None and CAMERA.ok
+        # Keyed on intent (`want_open`), not on `ok`: the camera opens *after* the
+        # units are streaming (nothing auto-connects any more), and a scan that is
+        # already running is what pins it at 30 fps - so the throttle has to start
+        # when the user presses เชื่อมต่อ, not once frames arrive.
+        return CAMERA is not None and CAMERA.want_open
 
     async def release_unit(self, address, orphe):
         """Hand the BLE link back to the operating system.
@@ -1089,7 +1102,9 @@ async def start_recording(name="", note="", hz=None):
         return {"ok": False, "error": "camera disabled (--no-camera): a take needs video"}
     cam = CAMERA.status()
     if not cam["ok"]:
-        return {"ok": False, "error": f"camera not ready: {cam['error'] or 'no frames'}"}
+        return {"ok": False,
+                "error": f"camera not ready: "
+                         f"{cam['error'] or cam.get('hint') or 'no frames'}"}
     if cam["width"] < 1920 or cam["height"] < 1080:
         return {"ok": False,
                 "error": f"camera is {cam['width']}x{cam['height']}; a take needs 1920x1080"}
@@ -1315,6 +1330,10 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_camera_devices()
         elif path == "/camera/select":
             self.handle_camera_select()
+        elif path == "/camera/connect":
+            self.handle_camera_connect()
+        elif path == "/camera/disconnect":
+            self.handle_camera_disconnect()
         elif path in ("/calibrate", "/calibrate.html"):
             self.send_page(CALIB_PAGE)
         elif path == "/calib/state":
@@ -1361,7 +1380,11 @@ class Handler(BaseHTTPRequestHandler):
                 self.send_json({"target": "camera", "ok": False,
                                 "error": "camera disabled"})
                 return
-            CAMERA.restart()
+            if not CAMERA.restart():
+                self.send_json({"target": "camera", "ok": False,
+                                "error": "camera is disconnected - press เชื่อมต่อ "
+                                         "on the camera card"})
+                return
             self.send_json({"target": "camera", "ok": True, "error": None})
             return
 
@@ -1464,6 +1487,48 @@ class Handler(BaseHTTPRequestHandler):
             return
         self.send_json({"ok": False, "error": f"unknown action {action!r}"})
 
+    def handle_camera_connect(self):
+        """GET /camera/connect - open the pinned camera (or say what is missing).
+
+        Separate from /camera/select on purpose: "use the camera I already pinned"
+        and "pin this other camera" are different decisions, and the page needs the
+        first one after ตัดการเชื่อมต่อ without re-scanning the device list.
+        """
+        if CAMERA is None:
+            self.send_json({"ok": False, "error": "camera disabled (--no-camera)"})
+            return
+        status = CAMERA.connect()
+        connected = status["connected"] and not status["needs_selection"]
+        self.send_json({
+            "ok": connected,
+            "connected": status["connected"],
+            "needs_selection": status["needs_selection"],
+            "selected_uid": status["selected_uid"],
+            "selected_name": status["selected_name"],
+            "error": None if connected else (
+                "no camera selected - press Scan, pick the device, then connect"
+                if status["needs_selection"] else status.get("error")),
+        })
+
+    def handle_camera_disconnect(self):
+        """GET /camera/disconnect - close the session, keep the pinned device.
+
+        Refused while a take is open: the take gate promises video for the whole
+        session, so silently ending it mid-recording is the kind of quiet damage
+        this codebase refuses elsewhere.
+        """
+        if CAMERA is None:
+            self.send_json({"ok": False, "error": "camera disabled (--no-camera)"})
+            return
+        if recording():
+            self.send_json({"ok": False,
+                            "error": "a take is recording - stop the take first "
+                                     "(its video would end here)"})
+            return
+        status = CAMERA.disconnect()
+        status["ok"] = True
+        self.send_json(status)
+
     def handle_camera_devices(self):
         """GET /camera/devices - a fresh look at what AVFoundation exposes.
 
@@ -1480,6 +1545,7 @@ class Handler(BaseHTTPRequestHandler):
             "selected_uid": selected,
             "selected_name": CAMERA.selected_name if CAMERA is not None else None,
             "needs_selection": CAMERA.needs_selection() if CAMERA is not None else True,
+            "connected": bool(CAMERA and CAMERA.want_open),
         })
 
     def handle_camera_select(self):
@@ -1559,6 +1625,11 @@ class Handler(BaseHTTPRequestHandler):
         if CAMERA is None:
             self.send_error(503, "camera disabled (--no-camera)")
             return
+        # Closed on purpose: answer now instead of waiting 5 s for a frame that
+        # is never coming (the page stops asking, but curl/VLC may not).
+        if not CAMERA.want_open:
+            self.send_error(503, "camera disconnected")
+            return
         deadline = time.monotonic() + 5.0
         while not CAMERA.ok and CAMERA.error is None and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -1582,6 +1653,11 @@ class Handler(BaseHTTPRequestHandler):
             self.send_error(503, "camera disabled (--no-camera)")
             return
         # the camera device takes a moment to open; do not fail the first <img>
+        # Closed on purpose: answer now instead of waiting 5 s for a frame that
+        # is never coming (the page stops asking, but curl/VLC may not).
+        if not CAMERA.want_open:
+            self.send_error(503, "camera disconnected")
+            return
         deadline = time.monotonic() + 5.0
         while not CAMERA.ok and CAMERA.error is None and time.monotonic() < deadline:
             time.sleep(0.05)
@@ -1688,6 +1764,7 @@ async def run(args):
                               fps=args.camera_fps,
                               preview_fps=args.camera_preview_fps,
                               allow_fallback=args.camera_fallback,
+                              connect=args.camera_autoconnect,
                               video_bitrate=int(args.video_bitrate * 1e6))
         CAMERA.start()
 
@@ -1695,13 +1772,17 @@ async def run(args):
     # wins for the whole session - camera first = 60 fps, BLE first = the camera
     # stays at 30 fps no matter how often the format is re-asserted.
     if CAMERA is not None:
+        if not CAMERA.want_open:
+            print("  camera: closed - nothing is opened until you press "
+                  "เชื่อมต่อ on the camera card (--camera-autoconnect to skip)")
         deadline = time.monotonic() + 6.0
-        while time.monotonic() < deadline and not CAMERA.ok and CAMERA.error is None:
+        while (CAMERA.want_open and time.monotonic() < deadline
+               and not CAMERA.ok and CAMERA.error is None):
             await asyncio.sleep(0.25)
-        if CAMERA.needs_selection():
+        if CAMERA.want_open and CAMERA.needs_selection():
             print("  camera: not selected yet - press Scan on the camera card "
                   "and pick the device")
-        else:
+        elif CAMERA.want_open:
             state = "open" if CAMERA.ok else (CAMERA.error or "not available")
             print(f"  camera {state} before the sensors connect")
 
@@ -1762,9 +1843,14 @@ def parse_args(argv=None):
                         help="static nominal sample rate shown in the UI "
                              f"(default: {DEFAULT_NOMINAL_HZ})")
     parser.add_argument("--camera-uid", default=DEFAULT_CAMERA_UID,
-                        help="AVFoundation uniqueID of the camera to open; skips "
-                             "the Scan/connect click (list them with "
+                        help="AVFoundation uniqueID of the camera to pin. Pinning "
+                             "does not open it - press เชื่อมต่อ on the page, or "
+                             "add --camera-autoconnect (list uids with "
                              "`.venv/bin/python active/camera.py --list`)")
+    parser.add_argument("--camera-autoconnect", action="store_true",
+                        default=CAMERA_AUTOCONNECT,
+                        help="open the pinned camera at startup instead of waiting "
+                             "for เชื่อมต่อ on the page (default: stay closed)")
     parser.add_argument("--camera-name", default=DEFAULT_CAMERA_NAME,
                         help="old substring match on the device name or model id "
                              "(e.g. iPhone matches iPhone14,5); off by default - "

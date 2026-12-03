@@ -206,7 +206,7 @@
     </header>
     <div class="camframe">
       <img id="cam" alt="camera preview">
-      <div class="camhint" id="cam-hint">รอกล้อง…</div>
+      <div class="camhint" id="cam-hint">ยังไม่ได้เชื่อมต่อกล้อง</div>
       <div class="overlay">
         <span id="cam-fps">— fps</span>
         <span id="cam-res">—</span>
@@ -219,6 +219,8 @@
           <option value="">— ยังไม่ได้เลือกกล้อง —</option>
         </select>
         <button class="btn small" id="cam-connect" type="button">เชื่อมต่อ</button>
+        <button class="btn small" id="cam-disconnect" type="button" disabled
+                title="ปิด session ของกล้อง (จำกล้องที่เลือกไว้ — กดเชื่อมต่อกลับได้ทันที)">ตัดการเชื่อมต่อ</button>
         <span class="note" id="cam-pick-note">ยังไม่ได้เลือกกล้อง</span>
       </div>
       <div class="camstats">
@@ -712,12 +714,17 @@ let camPolling = false;
 let camLastFrames = -1;
 let camDeadPolls = 0;
 let camSeq = 0;
+// Whether the *server* is allowed to have the camera open. Kept apart from
+// `c.ok` (frames are arriving) and from the pinned uid (which device): the page
+// only asks for JPEGs while this is true, so a closed camera costs nothing.
+let camConnected = false;
 
 function pumpFrame() {
-  if (camPolling) return;
+  if (camPolling || !camConnected) return;
   camPolling = true;
   const img = new Image();
   img.onload = () => {
+    if (!camConnected) { camPolling = false; return; }  // closed while in flight
     camImg.src = img.src;          // paint only complete frames, no flicker
     camImg.style.display = '';
     camHint.style.display = 'none';
@@ -734,26 +741,65 @@ function pumpFrame() {
 
 function startCameraStream() {
   clearInterval(camTimer);
+  if (!camConnected) return;
   camTimer = setInterval(pumpFrame, PREVIEW_INTERVAL_MS);
   pumpFrame();
+}
+
+function stopCameraStream() {
+  clearInterval(camTimer);
+  camTimer = null;
+  camPolling = false;
+}
+
+// Draw the "camera is closed on purpose" state. Not an error: the server says
+// `connected: false` and hands us one sentence to print.
+function showCameraClosed(c) {
+  camConnected = false;
+  stopCameraStream();
+  camImg.style.display = 'none';
+  camImg.removeAttribute('src');   // no stale last frame under the hint
+  camHint.style.display = 'flex';
+  camHint.textContent = c && c.needs_selection
+    ? 'ยังไม่ได้เลือกกล้อง — กด Scan แล้วเลือกเครื่อง'
+    : 'ตัดการเชื่อมต่อกล้องแล้ว — กด "เชื่อมต่อ" เพื่อเปิดใหม่';
+  camErr.style.display = 'none';
+  document.getElementById('cam-title').textContent = 'disconnected';
+  document.getElementById('cam-fps').textContent = '— fps';
+  document.getElementById('cam-disconnect').disabled = true;
+  setPickNote(c && c.needs_selection
+    ? 'ยังไม่ได้เลือกกล้อง'
+    : 'กล้องปิดอยู่ (เลือกเครื่องที่ต้องการไว้ได้ แล้วกดเชื่อมต่อ)', false);
 }
 
 function pollCamera() {
   fetch('/camera')
     .then((r) => r.json())
     .then((c) => {
+      const wasConnected = camConnected;
+      camConnected = c.connected !== false;   // missing field = old server = open
+      document.getElementById('cam-disconnect').disabled = !camConnected;
+      if (!camConnected) {
+        if (wasConnected) camLastFrames = -1;
+        showCameraClosed(c);
+        return;
+      }
       if (!c.ok) {
         camImg.style.display = 'none';
         camHint.style.display = 'flex';
+        // No error and no frames = still opening (the device takes ~0.5 s); that
+        // is not a failure, so do not paint it red.
+        const opening = !c.error;
         camHint.textContent = c.needs_selection
           ? 'ยังไม่ได้เลือกกล้อง — กด Scan แล้วเลือกเครื่อง'
-          : 'กล้องยังไม่พร้อม';
-        camErr.style.display = 'block';
-        camErr.textContent = c.error || 'camera not available';
+          : (opening ? 'กำลังเปิดกล้อง…' : 'กล้องยังไม่พร้อม');
+        camErr.style.display = opening ? 'none' : 'block';
+        camErr.textContent = c.error || '';
         document.getElementById('cam-title').textContent = c.needs_selection
-          ? 'no camera selected' : 'not available';
+          ? 'no camera selected' : (opening ? 'opening…' : 'not available');
         return;
       }
+      if (!camTimer) startCameraStream();   // just opened: start asking for frames
       camFps = c.fps;
 
       if (c.frames === camLastFrames) {
@@ -810,6 +856,10 @@ function setPickNote(text, warn) {
   camPickNote.className = warn ? 'note warn' : 'note';
 }
 
+// "Which device" (the select) and "use it" (เชื่อมต่อ) are two decisions: an empty
+// select with a pin already on the server still connects, so the button stays
+// enabled and the server answers ("press Scan") when there is nothing to open.
+
 function scanCameras() {
   camScan.disabled = true;
   camScan.textContent = 'scanning…';
@@ -824,10 +874,14 @@ function scanCameras() {
         return;
       }
       camPick.disabled = false;
-      const none = document.createElement('option');
-      none.value = '';
-      none.textContent = '— ไม่ใช้กล้อง (ปิด preview) —';
-      camPick.appendChild(none);
+      if (!res.selected_uid) {
+        // A placeholder, not a choice: an empty select means "not picked here",
+        // and เชื่อมต่อ then asks the server to open whatever it has pinned.
+        const none = document.createElement('option');
+        none.value = '';
+        none.textContent = '— ยังไม่ได้เลือกกล้อง —';
+        camPick.appendChild(none);
+      }
       for (const d of res.devices) {
         const o = document.createElement('option');
         o.value = d.uid;
@@ -837,7 +891,7 @@ function scanCameras() {
       }
       if (!res.selected_uid) camPick.value = '';
       setPickNote(res.selected_uid
-        ? `กำลังใช้: ${res.selected_name || res.selected_uid}`
+        ? `เลือกไว้: ${res.selected_name || res.selected_uid}`
         : `${res.devices.length} อุปกรณ์ — เลือกแล้วกดเชื่อมต่อ`);
     })
     .catch(() => setPickNote('scan ไม่สำเร็จ', true))
@@ -850,31 +904,55 @@ camConnect.addEventListener('click', () => {
   const uid = camPick.value;
   camConnect.disabled = true;
   camConnect.textContent = '…';
-  // No name in the query: the server labels the pick from its own fresh list, so
-  // a renamed phone cannot be recorded under a stale label.
-  fetch('/camera/select?uid=' + encodeURIComponent(uid))
+  // A picked device is pinned *and* opened ("connect this one"); with no pick, ask
+  // the server to open whatever it already has pinned - no re-scan needed after
+  // ตัดการเชื่อมต่อ. No name in the query: the server labels the pick from its own
+  // fresh list, so a renamed phone cannot be recorded under a stale label.
+  const url = uid
+    ? '/camera/select?uid=' + encodeURIComponent(uid)
+    : '/camera/connect';
+  fetch(url)
     .then((r) => r.json())
     .then((res) => {
-      if (!res.ok) { setPickNote(res.error || 'เลือกไม่สำเร็จ', true); return; }
-      setPickNote(uid ? 'เชื่อมต่อแล้ว — รอภาพ…' : 'ยกเลิกการเลือกแล้ว');
+      if (!res.ok) { setPickNote(res.error || 'เชื่อมต่อไม่สำเร็จ', true); return; }
+      setPickNote(uid ? 'เชื่อมต่อแล้ว — รอภาพ…' : 'เชื่อมต่อแล้ว — กำลังเปิดกล้อง…');
+      camConnected = true;
       camImg.style.display = 'none';
       camHint.style.display = 'flex';
-      camHint.textContent = uid ? 'กำลังเปิดกล้อง…' : 'ยังไม่ได้เลือกกล้อง';
+      camHint.textContent = 'กำลังเปิดกล้อง…';
       camLastFrames = -1;
       startCameraStream();
       setTimeout(pollCamera, 700);
     })
-    .catch(() => setPickNote('เลือกไม่สำเร็จ', true))
+    .catch(() => setPickNote('เชื่อมต่อไม่สำเร็จ', true))
     .finally(() => {
       camConnect.disabled = false;
       camConnect.textContent = 'เชื่อมต่อ';
+      pollCamera();
     });
 });
 
-// Fill the list on load so the choice is visible without hunting for a button.
-scanCameras();
+// Close the AVFoundation session but keep the pinned device, so reconnecting is
+// one click. The server refuses while a take is open (the video would end there),
+// and says so in the note.
+document.getElementById('cam-disconnect').addEventListener('click', (e) => {
+  const btn = e.currentTarget;
+  btn.disabled = true;
+  fetch('/camera/disconnect')
+    .then((r) => r.json())
+    .then((res) => {
+      setPickNote(res.ok
+        ? 'ตัดการเชื่อมต่อกล้องแล้ว — กล้องที่เลือกยังจำไว้'
+        : (res.error || 'ตัดการเชื่อมต่อไม่สำเร็จ'), !res.ok);
+      pollCamera();
+    })
+    .catch(() => setPickNote('ตัดการเชื่อมต่อไม่สำเร็จ', true))
+    .finally(() => { btn.disabled = camConnected; });
+});
 
-startCameraStream();
+// Nothing is scanned on load: the page starts inert and says so. `pollCamera`
+// only reads state, so nothing is opened until a person presses a button.
+setPickNote('กด Scan เพื่อดูรายการกล้อง (ยังไม่เชื่อมต่ออะไรอัตโนมัติ)', false);
 pollCamera();
 setInterval(pollCamera, 1000);
 
@@ -886,6 +964,10 @@ document.getElementById('cam-usefps').addEventListener('click', () => {
 function reconnect(target, btn) {
   if (btn) { btn.disabled = true; btn.textContent = '…'; }
   fetch('/reconnect?target=' + encodeURIComponent(target))
+    .then((r) => r.json())
+    // A camera that is deliberately closed is not reopened by reconnect: say why
+    // instead of leaving the click without an answer.
+    .then((res) => { if (res && res.ok === false && res.error) setPickNote(res.error, true); })
     .catch(() => {})
     .finally(() => {
       if (btn) setTimeout(() => { btn.disabled = false; btn.textContent = 'reconnect'; }, 1200);
