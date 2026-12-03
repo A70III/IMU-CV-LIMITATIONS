@@ -394,6 +394,21 @@
     <tr><td>sync วิดีโอ</td>
         <td><code>--sync-flash</code> กระพริบ LED 3 ครั้งก่อนเริ่ม → หาเฟรมในวิดีโอได้</td></tr>
   </table>
+
+  <h3>เทคที่ได้จากปุ่ม ● บน dashboard (คนละชุดไฟล์กับ <code>record_session.py</code>)</h3>
+<pre><code>&lt;ชื่อ&gt;_&lt;วันที่&gt;/
+    meta.json                 units, ranges, coverage, video, relative, git_rev
+    sensors/unit_N_raw.csv    ทุก sample (counts + หน่วยจริง + quat, 3 นาฬิกา)
+    sensors/unit_N_&lt;hz&gt;hz.csv  resample ลงกริดตามช่อง hz บนหน้าเว็บ
+    packets/unit_N_packets.csv  BLE payload ดิบ (hex)
+    video/camera.mp4          H.264 1080p60
+    video/camera_index.csv    pts + host_ms ของทุกเฟรม
+    relative.csv              ★ มุมระหว่างสองเครื่องที่โชว์สด (offset/total/axis/bias/ψ) 10 Hz
+    sync/markers.json         เวลา LED กระพริบ</code></pre>
+  <p><code>relative.csv</code> คือคำตอบของ "ตอนนั้นมันขึ้นเลขอะไร": บรรทัดเดียวกับที่หน้าเว็บ
+     อ่าน ใช้ <code>host_ms</code> แกนเดียวกับ IMU และวิดีโอ → ตัดช่วงที่ต้องการได้ตรง ๆ และมี
+     <code>skew_ms</code> + <code>quat_host_ms_p/_d</code> บอกว่าสอง sample ที่ใช้คำนวณ
+     บรรทัดนั้นห่างกันเท่าไร (เอกสารทุกคอลัมน์: <a href="/columns" target="_blank">/columns</a>)</p>
 </section>
 
 <section id="cli">

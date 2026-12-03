@@ -366,6 +366,9 @@ class Store:
                     "gyro": tuple(unit["gyro"]),
                     "quat_age_s": (now - unit["quat_t"]) if unit["quat_t"] else None,
                     "acc_age_s": (now - unit["last_seen"]) if unit["last_seen"] else None,
+                    # the raw monotonic stamp, so a recorder can put each unit's
+                    # sample on the take's own timeline and report the skew
+                    "quat_t": unit["quat_t"],
                 }
         return out
 
@@ -524,10 +527,14 @@ class RelativeState:
         prox, dist = units.get(PROXIMAL_UNIT), units.get(DISTAL_UNIT)
         block = {
             "ok": False, "reason": None, "total": None, "signed": None,
+            "total_raw": None,
             "axis": None, "axis_source": None, "scatter": None, "drift": None,
             "gravity": None, "convention": None, "state": None,
             "tared": self._tare_rel is not None, "tare_age_s": None,
             "ages_ms": {}, "stale": False,
+            # which unit is which, so the CSV reader never has to guess and a
+            # swapped mount flips the sign in one place
+            "numbers": {"proximal": PROXIMAL_UNIT, "distal": DISTAL_UNIT},
             "compensated": False, "bias_locked": self._bias_locked,
             "drift_dps": None,
             "bias_dps": {str(k): round(v, 3) for k, v in self._bias.items()},
@@ -535,6 +542,12 @@ class RelativeState:
             "quiet_samples": {str(k): self._bias_n.get(k, 0)
                               for k in (PROXIMAL_UNIT, DISTAL_UNIT)},
             "tare_invalidated": self._tare_invalidated,
+        }
+        # arrival stamps of the two quaternions this row uses (monotonic seconds)
+        block["quat_t"] = {
+            str(number): unit["quat_t"]
+            for number, unit in ((PROXIMAL_UNIT, prox), (DISTAL_UNIT, dist))
+            if unit is not None and unit.get("quat_t")
         }
         ages = {}
         for name, unit in ((PROXIMAL_UNIT, prox), (DISTAL_UNIT, dist)):
@@ -602,7 +615,11 @@ class RelativeState:
         block.update({
             "ok": True,
             "total": round(total, 2),
+            "total_raw": round(AN.q_angle(raw_rel), 2),
             "rel_quat": rel,
+            # the two inputs of this row, kept as tuples for the recorder; they are
+            # stripped from the JSON snapshot (see snapshot())
+            "quat_p": q_prox, "quat_d": q_dist,
             "gravity": round(AN.gravity_tilt(prox["acc"], dist["acc"]), 2),
             "convention": round(max(AN.gravity_error(q_prox, prox["acc"]),
                                     AN.gravity_error(q_dist, dist["acc"])), 2),
@@ -683,7 +700,8 @@ class RelativeState:
         """JSON-safe copy for the SSE payload."""
         with self._lock:
             block = dict(self._block)
-        block.pop("rel_quat", None)
+        for key in ("rel_quat", "quat_p", "quat_d"):
+            block.pop(key, None)
         return block
 
 
@@ -1145,6 +1163,7 @@ async def start_recording(name="", note="", hz=None):
           f"hex={'on' if rec.hex_packets else 'off'})")
     if rec.warning:
         print(f"  ! {rec.warning}")
+    print("  relative.csv is being written at 10 Hz (offset/total/axis/bias)")
     await sync_marker(rec, blinks=3)   # start markers end up inside the video
     return {"ok": True, "session": rec.status()}
 
@@ -1169,6 +1188,11 @@ async def stop_recording():
               f"duration {video.get('verified_duration_s')} s")
         if video.get("error"):
             print(f"    ! video: {video['error']}")
+    rel = status.get("relative") or {}
+    if rel:
+        print(f"    relative.csv: {rel.get('rows')} rows "
+              f"({rel.get('ok_rows')} with a number, {rel.get('stale_rows')} stale), "
+              f"max pair skew {rel.get('max_skew_ms')} ms")
     return {"ok": True, "session": status}
 
 
@@ -1214,16 +1238,28 @@ async def calibration_task():
 
 
 async def relative_task():
-    """Sample the relative orientation at 10 Hz (cheap: ~50 float ops)."""
+    """Sample the relative orientation at 10 Hz (cheap: ~50 float ops).
+
+    While a take is open every sample also goes into `<take>/relative.csv`, so the
+    number on the page is in the dataset with the same `host_ms` as the IMU rows
+    and the video frames - not just "what the screen showed at the time".
+    """
     while True:
         await asyncio.sleep(REL_TASK_SEC)
         try:
-            RELATIVE.update(STORE)
+            block = RELATIVE.update(STORE)
         except Exception as exc:      # never take the dashboard down for this
             print(f"  ! relative: {type(exc).__name__}: {exc}")
             with RELATIVE._lock:
                 RELATIVE._block = {"ok": False,
                                    "reason": f"{type(exc).__name__}: {exc}"}
+            continue
+        rec = RECORDER
+        if rec is not None and rec.recording:
+            try:
+                rec.write_relative(block)
+            except Exception as exc:  # a full disk must not stop the preview
+                print(f"  ! relative.csv: {type(exc).__name__}: {exc}")
 
 
 def full_snapshot():

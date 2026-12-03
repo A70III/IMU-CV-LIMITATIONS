@@ -332,6 +332,12 @@ curl -s localhost:8765/relative | python3 -m json.tool
 2. สวม, เหยียดตรง (อย่าให้กระดูกชี้ดิ่ง), ถือนิ่ง 5 วิ → ท่า reference
 3. กวาดข้อต่อช้า ๆ 5 ครั้งถึง ~90° แล้วกลับ → AXIS / SCATTER / เครื่องหมาย
 
+**การเก็บลงเทค (ไม่ต้องเปิดหน้า `/relative` ค้างไว้):** `relative_task()` (10 Hz)
+ส่ง block เดียวกับที่หน้าเว็บอ่านให้ `recorder.RelativeSink` เขียนเป็น
+`<take>/relative.csv` — เพราะใช้ `host_ms` แกนเดียวกับ IMU และ `camera_index.csv`
+จึงตัดช่วงเวลาที่ต้องการได้ตรง ๆ และมี `skew_ms` / `quat_host_ms_p|d` บอกว่าสอง
+sample ที่ใช้คำนวณบรรทัดนั้นห่างกันเท่าไร (การซิงก์ที่ตรวจสอบได้ ไม่ใช่สัญญาใจ)
+
 ---
 
 ## 5. ข้อมูลบนดิสก์
@@ -344,6 +350,7 @@ active/data/recordings/<name>_<YYYYmmdd-HHMMSS>/
     packets/unit_1_packets.csv   BLE payload ดิบ (hex) เพื่อ audit (`--no-hex` ตัดทิ้ง)
     video/camera.mp4             H.264 1080p60 @12 Mbit/s (~5.4 GB/ชม.)
     video/camera_index.csv       1 แถว/เฟรม: pts + host_ms → ground truth ของการซิงก์
+    relative.csv                 ค่ามุมระหว่างเครื่องที่โชว์สด (offset/total/axis/bias) 10 Hz
     sync/markers.json            เวลา LED กระพริบ (เริ่ม ×3, จบ ×1) ใช้ตรวจ clock fit
 ```
 

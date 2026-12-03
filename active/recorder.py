@@ -18,6 +18,7 @@ side by side and described by one `meta.json`.
         video/camera.mp4             H.264 from AVAssetWriter (hardware encode)
         video/camera_index.csv       one row per frame: pts + host time, the sync ground truth
         sync/markers.json            LED flash times (start x3, end x1) for clock validation
+        relative.csv                 the live "angle between the units" numbers, 10 Hz
 
 Value levels, deliberately all three
 ------------------------------------
@@ -73,6 +74,26 @@ RAW_COLUMNS = ["seq", "acc_range_g", "gyro_range_dps"] + VALUE_COLUMNS
 GRID_COLUMNS = ["grid_index", "t_grid_ms", "ndist_ms", "src_seq"] + VALUE_COLUMNS
 PACKET_COLUMNS = ["host_ms", "len", "type", "serial", "hex"]
 
+# `relative.csv`: the number the page shows, one row per `RELATIVE.update()`.
+# `_p` = proximal unit, `_d` = distal unit; which number that is comes from
+# meta.json ("relative": {"units": {...}}), because swapping the mounts swaps the
+# sign of every angle in this file and nothing else.
+RELATIVE_COLUMNS = [
+    "host_ms", "ok", "reason", "stale",
+    "offset_deg", "total_deg", "total_raw_deg", "signed_deg",
+    "axis_x", "axis_y", "axis_z", "axis_source", "scatter_deg", "state",
+    "gravity_deg", "convention_deg",
+    "drift_deg", "tared", "tare_age_s", "tare_invalidated",
+    "compensated", "bias_locked", "drift_dps",
+    "bias_p_dps", "bias_d_dps", "psi_p_deg", "psi_d_deg",
+    "quiet_p", "quiet_d",
+    "age_p_ms", "age_d_ms", "skew_ms",
+    "quat_host_ms_p", "quat_host_ms_d",
+    "rel_w", "rel_x", "rel_y", "rel_z",
+    "qw_p", "qx_p", "qy_p", "qz_p",
+    "qw_d", "qx_d", "qy_d", "qz_d",
+]
+
 _SAFE = re.compile(r"[^\w.-]+", re.UNICODE)
 
 
@@ -89,6 +110,15 @@ def _cnt(value):
 
 def _num(value):
     return "{:.6f}".format(float(value))
+
+
+def _fmt(value, digits=3):
+    """Fixed-point text, empty when the value does not exist in this row.
+
+    `relative.csv` is mostly diagnostics, so "no axis yet" has to be visibly
+    different from "axis = 0": an empty cell, never 0.
+    """
+    return "" if value is None else f"{float(value):.{digits}f}"
 
 
 class UnitSink:
@@ -349,6 +379,134 @@ class UnitSink:
         }
 
 
+class RelativeSink:
+    """Writes the live relative-orientation numbers into the take folder.
+
+    One row per `RelativeState.update()` (10 Hz, the same tick the page reads), so
+    the CSV and what the operator saw on screen cannot be different numbers.
+
+    Why this file exists at all: every number in it is *derived* - the angle
+    between the two units, the fitted joint axis, the flexion sign, the gyro-bias
+    estimates and the yaw correction they integrate into. Without it a take only
+    has raw IMU + video, and reproducing "the dashboard said 34 deg" means re-running
+    the whole live estimator against the CSVs and hoping the tuning matches.
+
+    Time base: `host_ms` is the take origin, the same one in `sensors/*.csv` and
+    `video/camera_index.csv`, so a row lines up with both. The two quaternions a row
+    was computed from arrived at *different* instants - `quat_host_ms_p`/`_d` and
+    `skew_ms` say by how much, and `age_p_ms`/`age_d_ms` say the same thing from the
+    session's side. That is the difference between a real 20 deg and a 20 deg that
+    came from one unit's stale sample looking confident.
+    """
+
+    def __init__(self, directory, t0):
+        self.path = Path(directory) / "relative.csv"
+        self.t0 = t0
+        self._fh = open(self.path, "w", newline="")
+        self._csv = csv.writer(self._fh)
+        self._csv.writerow(RELATIVE_COLUMNS)
+        self.rows = 0
+        self.ok_rows = 0
+        self.stale_rows = 0
+        self.first_host_ms = None
+        self.last_host_ms = None
+        self.max_skew_ms = None
+        self.proximal = None
+        self.distal = None
+
+    def _rel_ms(self, stamp):
+        """A monotonic stamp on the take's own axis (host_ms), or None."""
+        return None if not stamp else (float(stamp) - self.t0) * 1000.0
+
+    def write(self, block):
+        """Append one row from a `RelativeState` block (dict)."""
+        if self._fh is None:
+            return
+        host_ms = (time.monotonic() - self.t0) * 1000.0
+        numbers = block.get("numbers") or {}
+        if numbers:
+            self.proximal = numbers.get("proximal", self.proximal)
+            self.distal = numbers.get("distal", self.distal)
+        key_p, key_d = str(self.proximal or 2), str(self.distal or 1)
+        ages = block.get("ages_ms") or {}
+        stamps = block.get("quat_t") or {}
+        host_p = self._rel_ms(stamps.get(key_p))
+        host_d = self._rel_ms(stamps.get(key_d))
+        skew = (host_p - host_d) if host_p is not None and host_d is not None else None
+        axis = (block.get("axis") or [None, None, None]) + [None, None, None]
+        bias = block.get("bias_dps") or {}
+        psi = block.get("psi_deg") or {}
+        quiet = block.get("quiet_samples") or {}
+        rel = block.get("rel_quat") or (None,) * 4
+        quat_p = block.get("quat_p") or (None,) * 4
+        quat_d = block.get("quat_d") or (None,) * 4
+        ok = bool(block.get("ok"))
+        stale = bool(block.get("stale"))
+
+        self._csv.writerow([
+            f"{host_ms:.3f}", int(ok), block.get("reason") or "", int(stale),
+            _fmt(block.get("offset")), _fmt(block.get("total")),
+            _fmt(block.get("total_raw")), _fmt(block.get("signed")),
+            _fmt(axis[0]), _fmt(axis[1]), _fmt(axis[2]),
+            block.get("axis_source") or "", _fmt(block.get("scatter")),
+            block.get("state") or "",
+            _fmt(block.get("gravity")), _fmt(block.get("convention")),
+            _fmt(block.get("drift")), int(bool(block.get("tared"))),
+            _fmt(block.get("tare_age_s"), 1), block.get("tare_invalidated") or "",
+            int(bool(block.get("compensated"))), int(bool(block.get("bias_locked"))),
+            _fmt(block.get("drift_dps"), 4),
+            _fmt(bias.get(key_p), 4), _fmt(bias.get(key_d), 4),
+            _fmt(psi.get(key_p), 3), _fmt(psi.get(key_d), 3),
+            quiet.get(key_p, ""), quiet.get(key_d, ""),
+            _fmt(ages.get(key_p), 1), _fmt(ages.get(key_d), 1), _fmt(skew, 1),
+            _fmt(host_p, 1), _fmt(host_d, 1),
+        ] + [_num(v) if v is not None else "" for v in rel]
+          + [_num(v) if v is not None else "" for v in quat_p]
+          + [_num(v) if v is not None else "" for v in quat_d])
+
+        self.rows += 1
+        self.ok_rows += int(ok)
+        self.stale_rows += int(stale)
+        self.first_host_ms = host_ms if self.first_host_ms is None else self.first_host_ms
+        self.last_host_ms = host_ms
+        if skew is not None:
+            self.max_skew_ms = (abs(skew) if self.max_skew_ms is None
+                                else max(self.max_skew_ms, abs(skew)))
+
+    def flush(self):
+        if self._fh is not None:
+            try:
+                self._fh.flush()
+            except OSError:
+                pass
+
+    def close(self):
+        self.flush()
+        if self._fh is not None:
+            try:
+                self._fh.close()
+            except OSError:
+                pass
+        self._fh = None
+
+    def stats(self):
+        span = 0.0
+        if self.first_host_ms is not None and self.last_host_ms is not None:
+            span = max(0.0, (self.last_host_ms - self.first_host_ms) / 1000.0)
+        return {
+            "file": str(self.path),
+            "rows": self.rows,
+            "ok_rows": self.ok_rows,
+            "stale_rows": self.stale_rows,
+            "measured_hz": (round((self.rows - 1) / span, 2)
+                            if span >= 0.5 and self.rows > 1 else None),
+            "duration_s": round(span, 3),
+            "max_skew_ms": round(self.max_skew_ms, 1) if self.max_skew_ms is not None else None,
+            "units": {"proximal": self.proximal, "distal": self.distal},
+            "columns": RELATIVE_COLUMNS,
+        }
+
+
 class SessionRecorder:
     """Owns one recording: the folder, the sinks, the video and meta.json."""
 
@@ -369,9 +527,11 @@ class SessionRecorder:
         self.sinks = {}
         self.markers = []
         self.camera = None
+        self.relative = None
         self.video_stats = None
         self.error = None
         self._unit_info = {}
+        self._relative_stats = None
         self._final = None
 
     # -- start / stop ------------------------------------------------------ #
@@ -407,6 +567,11 @@ class SessionRecorder:
         for address, meta in units.items():
             self._open_unit(address, meta)
 
+        # The relative-orientation numbers get their own file from the first
+        # second, even when no tare has been taken yet: "the estimator had no
+        # number here, and this is what it said" is data too.
+        self.relative = RelativeSink(self.dir, self.t0)
+
         if camera is not None:
             self.camera = camera
             try:
@@ -431,6 +596,11 @@ class SessionRecorder:
         sensor_bus.subscribe(address, "quat", sink.on_quat)
         sensor_bus.subscribe(address, "packet", sink.on_packet)
         return sink
+
+    def write_relative(self, block):
+        """Append one relative-orientation row (called from the 10 Hz task)."""
+        if self.relative is not None:
+            self.relative.write(block)
 
     def attach_unit(self, address, label, number, info):
         """Open a sink for a unit that came up after the take started."""
@@ -477,6 +647,12 @@ class SessionRecorder:
                 sensor_bus.unsubscribe(address, kind, fn)
             sink.close()
 
+        relative_stats = None
+        if self.relative is not None:
+            relative_stats = self._relative_stats = self.relative.stats()
+            self.relative.close()
+            self.relative = None
+
         (self.dir / "sync" / "markers.json").write_text(
             json.dumps({"markers": self.markers, "hz": self.hz}, indent=2) + "\n")
         self._write_meta(complete=True, wall_s=wall_s)
@@ -490,6 +666,7 @@ class SessionRecorder:
             "hex": self.hex_packets,
             "units": units,
             "video": self.video_stats,
+            "relative": relative_stats,
             "error": self.error,
             "warning": self.warning,
         }
@@ -499,6 +676,8 @@ class SessionRecorder:
     def flush(self):
         for sink in self.sinks.values():
             sink.flush()
+        if self.relative is not None:
+            self.relative.flush()
         camera = self.camera
         if camera is not None:
             try:
@@ -532,6 +711,7 @@ class SessionRecorder:
             "hex": self.hex_packets,
             "units": units,
             "video": video,
+            "relative": self.relative.stats() if self.relative is not None else None,
             "error": self.error,
             "warning": self.warning,
         }
@@ -561,6 +741,8 @@ class SessionRecorder:
             "git_rev": git_rev(),
             "units": [sink.stats(wall_s) for sink in self.sinks.values()],
             "video": self.video_stats if complete else None,
+            "relative": (self.relative.stats() if self.relative is not None
+                         else self._relative_stats),
             "markers": self.markers,
             "error": self.error,
             "warning": self.warning,
@@ -568,12 +750,16 @@ class SessionRecorder:
                 "raw": RAW_COLUMNS,
                 "grid": GRID_COLUMNS,
                 "packets": PACKET_COLUMNS if self.hex_packets else [],
+                "relative": RELATIVE_COLUMNS,
             },
             "notes": [
                 "counts are int16 raw values; g/dps = counts / 32768 * range",
                 "t_ms = packet_ms + 5 ms * sample_in_packet (device_ms is not monotonic)",
                 "host_ms is time.monotonic() relative to the session origin, shared by units",
                 "camera_index.csv pairs each video frame with host_ms; markers.json holds LED flashes",
+                "relative.csv is the live angle file: offset_deg is the number on the page, "
+                "total_raw_deg is it before yaw-drift compensation, skew_ms is how far apart "
+                "the two quaternions used for that row were",
             ],
         }
         try:

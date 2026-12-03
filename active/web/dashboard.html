@@ -639,8 +639,10 @@ function renderRecord(rec) {
         + (cov === null ? '' : ` (${cov.toFixed(0)}%)`);
     });
     const v = rec.video || {};
+    const rel = rec.relative || {};
     showRec(`● ${rec.name} · ${rec.elapsed_s.toFixed(1)}s · ${parts.join(' · ')}`
       + ` · video ${v.frames ?? 0}f ${v.measured_fps ?? 0}fps`
+      + ` · relative ${rel.rows ?? 0} rows (${rel.ok_rows ?? 0} ok)`
       + (rec.warning ? ` · ! ${rec.warning}` : '')
       + (rec.error ? ` · ! ${rec.error}` : ''), !rec.error);
     recPending = false;
@@ -690,6 +692,11 @@ recStop.addEventListener('click', () => {
         lines.push(`video: ${v.frames} frames ${v.width}x${v.height} `
           + `${v.measured_fps} fps · ${((v.bytes || 0) / 1e6).toFixed(0)} MB`
           + (v.error ? ` · ! ${v.error}` : ''));
+      }
+      const r = s.relative || {};
+      if (r.rows !== undefined) {
+        lines.push(`relative.csv: ${r.rows} rows · ${r.ok_rows} with a number`
+          + ` · ${r.stale_rows} stale · max pair skew ${r.max_skew_ms ?? '—'} ms`);
       }
       if (s.error) lines.push('error: ' + s.error);
       if (s.warning) lines.push('warning: ' + s.warning);
