@@ -717,6 +717,7 @@ class SessionRecorder:
             "hex": self.hex_packets,
             "units": units,
             "video": video,
+            "sensor_only": self.sensor_only,
             "relative": self.relative.stats() if self.relative is not None else None,
             "error": self.error,
             "warning": self.warning,
