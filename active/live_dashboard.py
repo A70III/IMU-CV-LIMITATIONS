@@ -100,11 +100,14 @@ from orphe_core import Orphe  # noqa: E402
 import angles as AN  # noqa: E402
 from camera import CameraSource, list_cameras  # noqa: E402
 from paths import (  # noqa: E402
+    CALIB_DIR,
     COLUMNS_PATH,
+    DOCS_DIR,
     NOTES_PATH,
     PAGE_PATH,
     SESSION_ROOT,
 )
+import calibration as CAL  # noqa: E402
 
 DEFAULT_PORT = 8765
 DEFAULT_UNITS = 2
@@ -396,22 +399,6 @@ TARE_STILL_DEG = 2.0        # spread of the reference window we accept
 TARE_MIN_SAMPLES = 3
 
 
-def mean_quat(quats):
-    """Sign-aligned mean of unit quaternions, normalised (no numpy here).
-
-    q and -q are the same rotation, so the sum has to flip the ones pointing the
-    other way first - otherwise a reference pose oscillating around a large angle
-    averages to the identity.
-    """
-    ref = quats[0]
-    acc = [0.0, 0.0, 0.0, 0.0]
-    for q in quats:
-        sign = 1.0 if sum(a * b for a, b in zip(q, ref)) >= 0 else -1.0
-        for i in range(4):
-            acc[i] += sign * q[i]
-    return AN.qnorm(tuple(acc))
-
-
 class RelativeState:
     """Live mounting numbers between the two units, sampled from `STORE`.
 
@@ -445,6 +432,7 @@ class RelativeState:
         self._bias = {}             # unit number -> deg/s about the vertical
         self._quiet = {}            # unit -> deque of (t, gyro . gravity) while still
         self._bias_n = {}           # quiet samples behind each bias
+        self._bias_locked = False   # True once a calibration file is applied
         self._psi = {}              # unit number -> accumulated yaw drift, deg
         self._last_t = None
         self._last_now = None       # the clock `update` uses, so tare() agrees with it
@@ -474,7 +462,7 @@ class RelativeState:
             return {"ok": False,
                     "error": f"only {len(window)} sample(s) in the last "
                              f"{TARE_WINDOW_S:.0f}s - wait a moment and press again"}
-        ref = mean_quat(window)
+        ref = AN.mean_quat(window)
         spread = max(AN.q_angle(AN.relative(ref, q)) for q in window)
         if spread > TARE_STILL_DEG:
             return {"ok": False, "spread_deg": round(spread, 2),
@@ -531,7 +519,8 @@ class RelativeState:
             "gravity": None, "convention": None, "state": None,
             "tared": self._tare_rel is not None, "tare_age_s": None,
             "ages_ms": {}, "stale": False,
-            "compensated": False, "drift_dps": None,
+            "compensated": False, "bias_locked": self._bias_locked,
+            "drift_dps": None,
             "bias_dps": {str(k): round(v, 3) for k, v in self._bias.items()},
             "psi_deg": {str(k): round(v, 2) for k, v in self._psi.items()},
             "quiet_samples": {str(k): self._bias_n.get(k, 0)
@@ -579,7 +568,8 @@ class RelativeState:
             up = AN.rotate(q, AN.WORLD_UP)          # the vertical, in this body frame
             gyro = unit.get("gyro") or (0.0, 0.0, 0.0)
             w_vert = sum(a * b for a, b in zip(gyro, up))
-            quiet = math.sqrt(sum(c * c for c in gyro)) < BIAS_STILL_DPS
+            quiet = (not self._bias_locked
+                     and math.sqrt(sum(c * c for c in gyro)) < BIAS_STILL_DPS)
             samples = self._quiet.setdefault(number, collections.deque())
             if quiet and dt > 0:
                 samples.append((now, w_vert))
@@ -609,6 +599,7 @@ class RelativeState:
                                     AN.gravity_error(q_dist, dist["acc"])), 2),
             "proximal": prox["label"], "distal": dist["label"],
             "compensated": compensated,
+            "bias_locked": self._bias_locked,
             "drift_dps": (round(self._bias[PROXIMAL_UNIT] - self._bias[DISTAL_UNIT], 3)
                           if compensated else None),
             # diagnostics: the per-unit bias estimates and the drift they have
@@ -673,6 +664,12 @@ class RelativeState:
             self._block = block
         return block
 
+    def current(self):
+        """(corrected relative quat, accumulated psi, ok) for the calibration task."""
+        with self._lock:
+            return (self._block.get("rel_quat"), dict(self._psi),
+                    bool(self._block.get("ok")))
+
     def snapshot(self):
         """JSON-safe copy for the SSE payload."""
         with self._lock:
@@ -682,6 +679,12 @@ class RelativeState:
 
 
 RELATIVE = RelativeState()
+
+# Guided calibration (its own page at /calibrate). The session is driven by the
+# page's four buttons; `calibration_task` only feeds it samples.
+CALIB = CAL.CalibrationSession()
+CALIB_PAGE = ACTIVE_DIR / "web" / "calibrate.html"
+CALIB_TASK_SEC = 0.1
 
 # The take in progress (or the last one, so the UI can show its summary).
 RECORDER = None
@@ -1158,6 +1161,43 @@ def record_status():
     return RECORDER.status() if RECORDER is not None else None
 
 
+def calibration_inputs():
+    """What `CalibrationSession.sample()` needs, or None when a unit is missing.
+
+    The reference pose and the axis are stored in the *corrected* frame (the same
+    one the panel shows), so a calibration applied later restores exactly the state
+    it was measured in - hence `psi` travels with it.
+    """
+    rel, psi, ok = RELATIVE.current()
+    if not ok or rel is None:
+        return None
+    units = STORE.relative_inputs((PROXIMAL_UNIT, DISTAL_UNIT))
+    out = {}
+    for number, unit in units.items():
+        if unit["quat_age_s"] is None or unit["quat_age_s"] > STALE_SEC:
+            return None
+        out[number] = {
+            "label": unit["label"],
+            "quat": AN.quat_from_csv(*unit["quat"]),
+            "acc": unit["acc"],
+            "gyro": unit["gyro"],
+            "age_ms": round(unit["quat_age_s"] * 1e3, 1),
+        }
+    if len(out) != 2:
+        return None
+    return {"ok": True, "units": out, "rel": rel, "psi": psi}
+
+
+async def calibration_task():
+    """Feed the calibration session while a step is collecting."""
+    while True:
+        await asyncio.sleep(CALIB_TASK_SEC)
+        try:
+            CALIB.sample(calibration_inputs())
+        except Exception as exc:
+            print(f"  ! calibration: {type(exc).__name__}: {exc}")
+
+
 async def relative_task():
     """Sample the relative orientation at 10 Hz (cheap: ~50 float ops)."""
     while True:
@@ -1252,6 +1292,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             self.wfile.write(body)
+        elif path.startswith("/docs/"):
+            self.send_docs(path[len("/docs/"):])
         elif path == "/events":
             self.stream_events()
         elif path == "/stream.mjpg":
@@ -1273,6 +1315,22 @@ class Handler(BaseHTTPRequestHandler):
             self.handle_camera_devices()
         elif path == "/camera/select":
             self.handle_camera_select()
+        elif path in ("/calibrate", "/calibrate.html"):
+            self.send_page(CALIB_PAGE)
+        elif path == "/calib/state":
+            self.handle_calibration("state")
+        elif path == "/calib/start":
+            self.handle_calibration("start")
+        elif path == "/calib/stop":
+            self.handle_calibration("stop")
+        elif path == "/calib/reset":
+            self.handle_calibration("reset")
+        elif path == "/calib/save":
+            self.handle_calibration("save")
+        elif path == "/calib/apply":
+            self.handle_calibration("apply")
+        elif path == "/calib/list":
+            self.handle_calibration("list")
         elif path == "/relative":
             self.send_json(RELATIVE.snapshot())
         elif path == "/relative/tare":
@@ -1336,6 +1394,75 @@ class Handler(BaseHTTPRequestHandler):
         if target == "camera" or (target in ("", "all") and CAMERA is not None):
             CAMERA.restart()
         self.send_json({"ok": all(r["ok"] for r in results), "results": results})
+
+    def send_docs(self, name):
+        """Serve a file from docs/ as plain text (`/docs/CALIBRATION.md`).
+
+        Resolved and checked to stay inside docs/, and limited to text files: a
+        documentation route is not a file server.
+        """
+        name = unquote(name)
+        target = (DOCS_DIR / name).resolve()
+        if (not name or not target.is_file()
+                or not target.is_relative_to(DOCS_DIR.resolve())
+                or target.suffix not in (".md", ".txt")):
+            self.send_error(404)
+            return
+        self.send_page(target, plain=True)
+
+    def handle_calibration(self, action):
+        """Guided calibration: the page's four buttons plus save/apply."""
+        params = parse_query(self.path)
+        if action == "state":
+            block = CALIB.block()
+            block["inputs_ok"] = calibration_inputs() is not None
+            block["profiles"] = CAL.profiles(CALIB_DIR)
+            self.send_json(block)
+            return
+        if action == "start":
+            self.send_json(CALIB.start(params.get("step", "")))
+            return
+        if action == "stop":
+            self.send_json(CALIB.stop())
+            return
+        if action == "reset":
+            CALIB.reset()
+            self.send_json({"ok": True})
+            return
+        if action == "list":
+            self.send_json({"profiles": CAL.profiles(CALIB_DIR)})
+            return
+        if action == "save":
+            profile = params.get("profile", "")
+            payload = CALIB.payload()
+            if not payload.get("ok", True):
+                self.send_json(payload)
+                return
+            payload["profile"] = profile
+            try:
+                path = CAL.save(CALIB_DIR, payload)
+            except (ValueError, OSError) as exc:
+                self.send_json({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                return
+            CALIB._profile = payload["profile"]
+            print(f"  calibration: saved {path}")
+            self.send_json({"ok": True, "profile": payload["profile"],
+                            "path": str(path)})
+            return
+        if action == "apply":
+            name = params.get("profile") or CALIB._profile
+            try:
+                payload = CAL.load(CALIB_DIR, name)
+            except (FileNotFoundError, ValueError) as exc:
+                self.send_json({"ok": False, "error": str(exc)})
+                return
+            result = CAL.apply(RELATIVE, payload)
+            if result.get("ok"):
+                print(f"  calibration: applied {name} "
+                      f"(bias locked, axis restored, reference re-tared)")
+            self.send_json(result)
+            return
+        self.send_json({"ok": False, "error": f"unknown action {action!r}"})
 
     def handle_camera_devices(self):
         """GET /camera/devices - a fresh look at what AVFoundation exposes.
@@ -1587,6 +1714,7 @@ async def run(args):
         asyncio.create_task(device_info_task(hub)),
         asyncio.create_task(record_task()),
         asyncio.create_task(relative_task()),
+        asyncio.create_task(calibration_task()),
     ]
 
     # Cooperative shutdown: Ctrl+C sets an event instead of cancelling this

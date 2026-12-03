@@ -1,5 +1,9 @@
 # `active/` — สถาปัตยกรรม และหลักการของ "มุมระหว่างสองเครื่อง"
 
+> อ่านเวอร์ชันภาษาไทยแบบไม่ต้องเป็นวิศวกร: **[CALIBRATION.md](CALIBRATION.md)**
+> (calibrate ทำยังไง, ตัวเลขอ่านว่าอย่างไร, อาการ → สาเหตุ → วิธีแก้)
+> ไฟล์นี้คือรายละเอียดเชิงวิศวกรรมของเรื่องเดียวกัน
+
 เอกสารนี้อธิบาย **ทุกไฟล์ใน `active/` ทำงานยังไง** และ **ตัวเลข relative angle บน
 dashboard คิดจากอะไร** ตัวเลขทุกตัวที่อ้างถึงในไฟล์นี้วัดจากของจริง (2 units, ~200 Hz,
 7 takes ใน `active/data/recordings`, เครื่อง macOS + iPhone 13 Continuity Camera)
@@ -59,11 +63,14 @@ dashboard คิดจากอะไร** ตัวเลขทุกตัว�
 | `sensor_bus.py` | fan-out ของ callback + hook ของ raw packet | ไลบรารี |
 | `angles.py` | คณิตศาสตร์ quaternion + มุมระหว่างเครื่อง + yaw-drift correction | ไลบรารี |
 | `relative_check.py` | ตรวจ mounting แบบ offline จาก take ที่อัดไว้ | ✅ |
+| `calibration.py` | wizard 4 ขั้น: วัด bias / reference / axis / verify + บันทึกโปรไฟล์ | ไลบรารี |
 | `paths.py` | ที่อยู่ของทุกอย่าง (ทางเดียวที่รู้ชื่อโฟลเดอร์) | ไลบรารี |
 | `web/dashboard.html` | หน้าเว็บ (อ่านใหม่ทุก request → แก้แล้ว reload ได้) | — |
 | `web/notes.html` | `/notes` ข้อจำกัด/flag/endpoint (ภาษาไทย) | — |
+| `web/calibrate.html` | `/calibrate` หน้า wizard สำหรับเก็บค่าคาลิเบรต | — |
 | `tests/test_angles.py` | quaternion: field order, เครื่องหมาย, แกน, yaw correction (20 tests) | ✅ |
 | `tests/test_relative_state.py` | state machine สด: tare, drift, reconnect, ทิศการงอ (11 tests) | ✅ |
+| `tests/test_calibration.py` | wizard: ยอมรับ/ปฏิเสธแต่ละขั้น + save/load/apply (16 tests) | ✅ |
 | `data/` | runtime state (gitignored): takes + BLE cache | — |
 
 ---
@@ -135,7 +142,44 @@ dashboard คิดจากอะไร** ตัวเลขทุกตัว�
 
 ระหว่างเปิด take: **ห้ามสแกน BLE**, flush ทุก 1 วิ, LED กระพริบ 3 ครั้งเป็น marker
 
-### 3.6 HTTP
+### 3.6 การ calibrate (`/calibrate`)
+
+หน้า wizard 4 ขั้น เพราะค่าที่ต้องใช้จริง 3 อย่าง **วัดพร้อมกันไม่ได้** — เดิมเก็บจาก
+การคลิกครั้งเดียว (เฉลี่ย 1 วิ) ซึ่งเป็นเหตุผลที่ "calibrate แล้วเพี้ยน"
+
+| ขั้น | ท่า | ได้อะไร | เงื่อนไขผ่าน |
+|---|---|---|---|
+| `bias` | วางราบบนโต๊ะ นิ่ง **45 วิ** | gyro bias 3 แกน + noise ต่อเครื่อง | เวลา ≥ 20 วิ, `\|mean gyro\|` < 5 °/s, std < 0.6 °/s, `\|acc\|` 0.9–1.1 g |
+| `reference` | สวมแล้วเหยียดตรง นิ่ง **5 วิ** | ท่า 0° (tare) + spread | เวลา ≥ 3 วิ, ท่ากระจาย < 1.5° |
+| `axis` | กวาดขึ้น ~90° ×3 | แกนข้อต่อ + scatter + ทิศ + | กวาด ≥ 60°, ตัวอย่าง ≥ 12 จุด, scatter < 5° |
+| `verify` | กลับท่าเหยียดตรง นิ่ง **3 วิ** | return error + drift ที่เหลือ | ต้องกลับมา < 3° (รายงานเป็น pass/fail) |
+
+- ขั้น `axis`/`verify` ต้องมี `reference` ก่อน (เซิร์ฟเวอร์บังคับ)
+- เก็บได้เฉพาะตอน **สองเครื่องสด** (`calibration_inputs()` คืน `None` ถ้าไม่มี)
+- ขั้นที่อิงเวลา (bias/reference/verify) **หยุดเองเมื่อครบเป้า** แล้วตรวจเงื่อนไข;
+  `axis` เป็นการกดหยุดเอง (ขึ้นกับว่ากวาดจบเมื่อไร)
+- บันทึกลง `active/data/calibration/<profile>.json` (gitignored) — โครงสร้าง:
+
+```json
+{ "format": 1, "profile": "elbow-left", "saved": "…",
+  "units": {"proximal": 2, "distal": 1},
+  "bias": {...}, "reference": {...}, "axis": {...},
+  "apply": {"bias_dps": {"2": -0.3541, "1": 0.0912},
+            "reference_rel": [w,x,y,z], "psi": {"2": 0.0, "1": 0.0},
+            "axis": [x,y,z]},
+  "raw": {...} }
+```
+
+**apply** (`/calib/apply`) = คืนของ 3 อย่างเข้า `RelativeState`:
+1. `_bias` = ค่าที่วัดได้ + **`_bias_locked = True`** → ตัวประมาณสด (median 30 วิ) หยุดทับ
+2. `_psi` = ค่า ณ ตอนวัด → frame ต่อเนื่อง (reference กับ pose ปัจจุบันอยู่กรอบเดียวกัน)
+3. `_tare_rel` = ท่า 0° ที่วัดไว้ และ `_axis` = แกนที่ fit ได้ → **`signed` ใช้ได้ทันที**
+   ไม่ต้องกวาดใหม่เพื่อหาแกน
+
+**ใช้ซ้ำได้แค่ไหน:** `gyro bias` เป็นสมบัติของตัวเครื่อง → ใช้ซ้ำได้ ·
+`axis` + `reference` ผูกกับการติดตั้ง → ถอด/ติดใหม่ต้องวัดขั้น 2–4 ใหม่
+
+### 3.7 HTTP
 
 | path | คืนอะไร |
 |---|---|
@@ -147,6 +191,9 @@ dashboard คิดจากอะไร** ตัวเลขทุกตัว�
 | `/relative`, `/relative/tare`, `/relative/reset` | มุมระหว่างเครื่อง (§4) |
 | `/reconnect?target=unit_1\|unit_2\|camera\|all` | ต่อใหม่ |
 | `/record/start`, `/record/stop`, `/record/status` | take |
+| `/calibrate` | หน้า wizard เก็บค่าคาลิเบรต |
+| `/calib/state`, `/calib/start?step=`, `/calib/stop`, `/calib/reset` | ขับเคลื่อน wizard |
+| `/calib/save?profile=`, `/calib/apply?profile=`, `/calib/list` | เก็บ/ใช้โปรไฟล์ |
 
 ---
 

@@ -121,6 +121,35 @@ def q_angle(q):
     return 2.0 * math.acos(w) * DEG
 
 
+def mean_quat(quats):
+    """Sign-aligned mean of unit quaternions, normalised (no numpy here).
+
+    q and -q are the same rotation, so the sum has to flip the ones pointing the
+    other way first - otherwise a pose oscillating around a large angle averages to
+    the identity. Used for the tare reference and for calibration captures, where
+    the whole point is to average a *held* pose.
+    """
+    quats = list(quats)
+    if not quats:
+        return (1.0, 0.0, 0.0, 0.0)
+    ref = quats[0]
+    acc = [0.0, 0.0, 0.0, 0.0]
+    for q in quats:
+        sign = 1.0 if sum(a * b for a, b in zip(q, ref)) >= 0 else -1.0
+        for i in range(4):
+            acc[i] += sign * q[i]
+    return qnorm(tuple(acc))
+
+
+def spread(quats):
+    """Max angle (deg) of a set of quaternions from their mean - capture quality."""
+    quats = list(quats)
+    if not quats:
+        return None
+    mean = mean_quat(quats)
+    return max(q_angle(relative(mean, q)) for q in quats)
+
+
 def q_axis(q):
     """Unit rotation axis, or None when degenerate (angle ~0 or ~180)."""
     w, x, y, z = q

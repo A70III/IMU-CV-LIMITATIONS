@@ -321,6 +321,13 @@
      ของการเช็คติดตั้ง — แถบจะขึ้น <b>"ควรตั้งศูนย์ใหม่"</b> เป็นสีแดงเมื่อเลยกำหนด
      และการ <b>reconnect</b> จะล้างจุดอ้างอิงทิ้งอัตโนมัติ (fusion เริ่ม heading ใหม่)</p>
 
+  <h3>คาลิเบรตให้แน่นขึ้น: <code>/calibrate</code></h3>
+  <p>การ <b>tare 1 วิ</b> บนหน้านี้เป็นการแก้ขัด; ถ้าต้องการค่าที่เชื่อถือได้ให้ใช้หน้า
+     <b><code>/calibrate</code></b> ซึ่งวัด 4 ขั้นแยกกัน (bias 45 วิ / ท่า 0° 5 วิ /
+     กวาดแกน 90° / ตรวจว่าวกกลับมาเป็น 0) และ<b>ปฏิเสธ</b>การเก็บที่ยังขยับหรือได้แกนส่าย
+     แล้วบันทึกเป็นโปรไฟล์ — apply แล้ว bias จะถูก<b>ล็อก</b> (ตัวประมาณสดหยุดทับ) และ
+     <code>signed</code> ใช้ได้ทันทีเพราะรู้แกนแล้ว</p>
+
   <p>ปุ่ม <b>ตั้งศูนย์ (tare)</b> = “ท่านี้คือ 0°” (ใช้<b>ค่าเฉลี่ย 1 วินาทีล่าสุด</b> ไม่ใช่ sample เดียว
      ณ ตอนกด และจะ<b>ปฏิเสธถ้ายังขยับอยู่</b>เกิน 2° เพราะจุดอ้างอิงที่เพี้ยนจะติดไปทั้ง session)
      <b>ล้าง</b> = กลับไปอ้างอิงตัวอย่างแรก</p>
@@ -345,6 +352,10 @@
     <tr><td><code>/relative</code></td><td>มุมระหว่าง 2 เครื่อง: total, signed, axis, scatter, gravity, drift, ages</td></tr>
     <tr><td><code>/relative/tare</code></td><td>ใช้ท่าปัจจุบันเป็นจุดอ้างอิง (ท่าเหยียดตรง)</td></tr>
     <tr><td><code>/relative/reset</code></td><td>ล้างจุดอ้างอิง + ประวัติการขยับ</td></tr>
+    <tr><td><code>/calibrate</code></td><td>หน้า wizard เก็บค่าคาลิเบรต 4 ขั้น</td></tr>
+    <tr><td><code>/calib/state|start|stop|reset</code></td><td>ขับเคลื่อน wizard</td></tr>
+    <tr><td><code>/calib/save|apply|list</code></td><td>เก็บ/ใช้โปรไฟล์ (data/calibration/*.json)</td></tr>
+    <tr><td><code>/docs/CALIBRATION.md</code></td><td>คู่มือ calibrate ฉบับคนใช้งาน (ไฟล์ใน <code>docs/</code>)</td></tr>
     <tr><td><code>/stream.mjpg</code></td><td>MJPEG preview (ใช้กับ <code>&lt;img&gt;</code> ได้ตรง ๆ)</td></tr>
     <tr><td><code>/frame.jpg</code></td><td>ภาพนิ่งล่าสุด</td></tr>
     <tr><td><code>/config</code></td><td>JSON: <code>nominal_hz</code>, <code>expected_units</code></td></tr>

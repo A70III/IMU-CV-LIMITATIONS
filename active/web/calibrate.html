@@ -1,0 +1,412 @@
+<!doctype html>
+<html lang="th">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ORPHE CORE — calibrate</title>
+<!--
+  Served by live_dashboard.py at /calibrate. Re-read on every request: edit and
+  reload, no restart.
+
+  This page is a wizard, on purpose. The old calibration was a single click, and a
+  single click can only average one pose for one second - which is exactly why the
+  numbers came out wrong. Each step here measures one thing, in the pose that makes
+  it measurable, and refuses to accept a capture that fails its own checks.
+-->
+<style>
+  :root { color-scheme: light; }
+  * { box-sizing: border-box; }
+  body { margin: 0; padding: 0 0 60px; background: #f5f6f8; color: #1f2328;
+         font: 14px/1.55 ui-monospace, SFMono-Regular, Menlo, monospace; }
+
+  .topbar { position: sticky; top: 0; z-index: 10; display: flex; gap: 16px;
+            align-items: center; justify-content: space-between; flex-wrap: wrap;
+            padding: 12px 24px; background: rgba(255,255,255,.94);
+            border-bottom: 1px solid #d8dee4; backdrop-filter: blur(6px); }
+  .brand { display: flex; align-items: baseline; gap: 14px; flex-wrap: wrap; }
+  h1 { font-size: 15px; margin: 0; font-weight: 700; letter-spacing: .03em; }
+  #status { font-size: 12px; color: #57606a; }
+  #status.live { color: #1a7f37; font-weight: 600; }
+  #status.down { color: #cf222e; font-weight: 600; }
+  .controls { display: flex; align-items: center; gap: 10px; font-size: 12px;
+              color: #57606a; }
+  a.btn, button.btn { font: inherit; font-size: 12px; text-decoration: none;
+                      padding: 5px 12px; color: #1f2328; background: #f6f8fa;
+                      border: 1px solid #d0d7de; border-radius: 6px; cursor: pointer; }
+  a.btn:hover, button.btn:hover { background: #eaeef2; }
+  .btn.primary { background: #0969da; border-color: #0969da; color: #fff; font-weight: 600; }
+  .btn.primary:hover { background: #0a5fc4; }
+  .btn.danger { color: #82071e; border-color: #ffcecb; background: #fff5f5; }
+  .btn[disabled] { opacity: .5; cursor: not-allowed; }
+
+  main { max-width: 1000px; margin: 0 auto; padding: 20px 24px 0; }
+  .intro { background: #fff; border: 1px solid #d8dee4; border-radius: 10px;
+           padding: 16px 18px; margin-bottom: 18px; font-size: 13px; }
+  .intro b { color: #0550ae; }
+  .intro ol { margin: 8px 0 0; padding-left: 20px; color: #57606a; }
+  .intro code { background: #f6f8fa; padding: 1px 5px; border-radius: 4px; }
+
+  .step { background: #fff; border: 1px solid #d8dee4; border-radius: 10px;
+          margin-bottom: 14px; overflow: hidden; }
+  .step.active { border-color: #0969da; box-shadow: 0 0 0 3px rgba(9,105,218,.12); }
+  .step.locked { opacity: .55; }
+  .step > header { display: flex; align-items: center; gap: 12px;
+                   padding: 12px 16px; flex-wrap: wrap; }
+  .num { width: 26px; height: 26px; flex: none; display: grid; place-items: center;
+         border-radius: 50%; background: #eaeef2; color: #57606a; font-weight: 700;
+         font-size: 13px; }
+  .step.done .num { background: #1a7f37; color: #fff; }
+  .step.active .num { background: #0969da; color: #fff; }
+  .step h2 { font-size: 14px; margin: 0; font-weight: 700; }
+  .step .why { font-size: 12px; color: #6e7781; flex: 1 1 260px; }
+  .step .body { padding: 0 16px 14px 54px; }
+  .instr { font-size: 13px; color: #1f2328; background: #f6f8fa;
+           border-left: 3px solid #d0d7de; padding: 8px 12px; border-radius: 0 6px 6px 0;
+           margin-bottom: 10px; }
+  .bar { height: 8px; background: #eaeef2; border-radius: 99px; overflow: hidden;
+         margin: 8px 0; }
+  .bar > i { display: block; height: 100%; width: 0; background: #0969da;
+             transition: width .12s linear; }
+  .live { display: flex; gap: 16px; flex-wrap: wrap; font-size: 12px; color: #57606a; }
+  .live b { color: #1f2328; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .ok { color: #1a7f37; font-weight: 600; }
+  .bad { color: #cf222e; font-weight: 600; }
+  .warn { color: #9a6700; font-weight: 600; }
+  .result { margin-top: 10px; font-size: 12px; border-top: 1px dashed #d8dee4;
+            padding-top: 8px; }
+  .result table { border-collapse: collapse; font-size: 12px; }
+  .result td { padding: 1px 10px 1px 0; color: #57606a; }
+  .result td b { color: #1f2328; }
+  .msg { margin-top: 8px; font-size: 12px; color: #cf222e; }
+  .badge { font-size: 11px; margin-left: auto; }
+  .actions { display: flex; gap: 8px; align-items: center; flex-wrap: wrap;
+             margin-top: 10px; }
+
+  .save { background: #fff; border: 1px solid #d8dee4; border-radius: 10px;
+          padding: 16px; margin-top: 6px; }
+  .save h2 { font-size: 14px; margin: 0 0 10px; }
+  .save input { font: inherit; font-size: 13px; padding: 6px 10px; width: 200px;
+                border: 1px solid #d0d7de; border-radius: 6px; }
+  .save input:focus { outline: 2px solid #0969da; outline-offset: -1px; }
+  .profiles { margin-top: 12px; font-size: 12px; }
+  .profiles table { border-collapse: collapse; width: 100%; }
+  .profiles th, .profiles td { text-align: left; padding: 4px 8px 4px 0;
+                               border-bottom: 1px solid #eaeef2; color: #57606a; }
+  .profiles th { color: #6e7781; font-weight: 600; font-size: 11px;
+                 text-transform: uppercase; letter-spacing: .05em; }
+  .note { font-size: 12px; color: #6e7781; margin-top: 8px; }
+</style>
+</head>
+<body>
+
+<div class="topbar">
+  <div class="brand">
+    <h1>Calibrate — 2 sensors</h1>
+    <span id="status">connecting…</span>
+  </div>
+  <div class="controls">
+    <span id="conv">quat↔acc —</span>
+    <a class="btn" href="/">← dashboard</a>
+    <a class="btn" href="/notes">ข้อจำกัด</a>
+    <a class="btn" href="/docs/CALIBRATION.md">วิธีใช้ (MD)</a>
+  </div>
+</div>
+
+<main>
+  <div class="intro">
+    <b>ทำไมต้องมี 4 ขั้น:</b> ค่าที่ต้องใช้จริงมี 3 อย่างที่วัดพร้อมกันไม่ได้ —
+    <code>gyro bias</code> ต้องวางนิ่ง, <code>ท่า 0°</code> ต้องสวมแล้วเหยียดตรง,
+    <code>แกนข้อต่อ</code> ต้องขยับให้เห็น และขั้นสุดท้ายคือ<b>พิสูจน์</b>ว่าวกกลับมาเป็น 0 จริง
+    <ol>
+      <li>วางสองเครื่องราบบนโต๊ะ <b>นิ่ง 45 วิ</b> → วัด bias/noise ของ gyro</li>
+      <li>สวมให้เรียบร้อย เหยียดตรง <b>ถือนิ่ง 5 วิ</b> → ท่า 0°</li>
+      <li><b>กวาดขึ้น ~90° ช้า ๆ 3 ครั้ง</b> → แกนข้อต่อ + ทิศ +</li>
+      <li>กลับมาท่าเหยียดตรง <b>นิ่ง 3 วิ</b> → ตรวจว่ายังเป็น 0</li>
+    </ol>
+  </div>
+
+  <div id="steps"></div>
+
+  <div class="save">
+    <h2>บันทึกเป็นโปรไฟล์</h2>
+    <div class="actions">
+      <input id="profile" type="text" placeholder="elbow-left" maxlength="40"
+             spellcheck="false">
+      <button class="btn primary" id="save" type="button" disabled>บันทึก</button>
+      <button class="btn" id="apply" type="button" disabled>ใช้โปรไฟล์ที่เลือก</button>
+      <button class="btn danger" id="reset" type="button">เริ่มใหม่ทั้งหมด</button>
+    </div>
+    <div class="msg" id="save-msg"></div>
+    <div class="note">
+      <b>ใช้ซ้ำได้แค่ไหน:</b> <code>gyro bias</code> เป็นสมบัติของตัวเครื่อง → ใช้ซ้ำได้เรื่อย ๆ ·
+      <b><code>แกนข้อต่อ</code> + <code>ท่า 0°</code> ผูกกับการติดตั้ง</b> → ถอด/ติดใหม่ต้องวัดขั้น 2–4 ใหม่
+    </div>
+    <div class="profiles" id="profiles"></div>
+  </div>
+</main>
+
+<script>
+const STEPS = [
+  { key: 'bias', title: 'วัด gyro bias', why: 'สองเครื่องวางราบบนโต๊ะ ไม่แตะ',
+    instr: 'วางสองเครื่องราบบนโต๊ะให้หน้าหันทางเดียวกัน แล้ว<b>ปล่อยนิ่ง 45 วินาที</b> — ห้ามแตะโต๊ะ/สาย',
+    needs: [] },
+  { key: 'reference', title: 'ท่า 0° (เหยียดตรง)', why: 'จุดอ้างอิงของมุมทั้งหมด',
+    instr: 'สวมอุปกรณ์ <b>เหยียดข้อให้ตรง</b> (อย่าให้แขน/ขาชี้ดิ่งลง) แล้ว<b>ถือนิ่ง 5 วินาที</b>',
+    needs: ['bias'] },
+  { key: 'axis', title: 'แกนข้อต่อ + ทิศ +', why: 'ทำให้มุมมีเครื่องหมาย (งอขึ้น/ลง)',
+    instr: 'จากท่าเหยียดตรง <b>กวาดข้อขึ้นช้า ๆ ถึง ~90° แล้วกลับ</b> ทำ 3 ครั้ง (~10 วิ) — ครั้งแรกคือทิศ +',
+    needs: ['reference'], manual: true },
+  { key: 'verify', title: 'กลับมาท่า 0°', why: 'พิสูจน์ว่าไม่เพี้ยน',
+    instr: 'กลับมาท่าเหยียดตรงแบบขั้นที่ 2 แล้ว<b>ถือนิ่ง 3 วินาที</b> — ค่าที่ได้ควรกลับมาใกล้ 0',
+    needs: ['reference', 'axis'] },
+];
+
+let state = null;
+let autoStopFor = null;      // `${step}:${elapsed}` guard so auto-stop fires once
+let selectedProfile = null;
+
+const $ = (id) => document.getElementById(id);
+const deg = (v, d = 1) => (v === null || v === undefined ? '—' : `${Number(v).toFixed(d)}°`);
+
+// ---- render the step cards once ------------------------------------------
+function buildSteps() {
+  $('steps').innerHTML = STEPS.map((s, i) => `
+    <section class="step" id="step-${s.key}">
+      <header>
+        <span class="num">${i + 1}</span>
+        <h2>${s.title}</h2>
+        <span class="why">${s.why}</span>
+        <span class="badge" id="badge-${s.key}"></span>
+      </header>
+      <div class="body">
+        <div class="instr">${s.instr}</div>
+        <div class="bar"><i id="bar-${s.key}"></i></div>
+        <div class="live" id="live-${s.key}">&nbsp;</div>
+        <div class="actions">
+          <button class="btn primary" id="go-${s.key}" data-step="${s.key}" type="button">เริ่มเก็บ</button>
+          <span class="note" id="hint-${s.key}"></span>
+        </div>
+        <div class="result" id="result-${s.key}" style="display:none"></div>
+        <div class="msg" id="msg-${s.key}"></div>
+      </div>
+    </section>`).join('');
+  for (const s of STEPS) {
+    $(`go-${s.key}`).addEventListener('click', () => toggle(s.key));
+  }
+}
+
+// ---- one button per step: start, or stop if it is already collecting ------
+function toggle(step) {
+  if (state && state.step === step) {
+    fetch('/calib/stop').then(poll);
+  } else {
+    autoStopFor = null;
+    fetch('/calib/start?step=' + encodeURIComponent(step)).then(poll);
+  }
+}
+
+function poll() {
+  fetch('/calib/state')
+    .then((r) => r.json())
+    .then((s) => { state = s; render(s); })
+    .catch(() => {
+      $('status').className = 'down';
+      $('status').textContent = 'server not reachable';
+    });
+}
+
+// ---- render --------------------------------------------------------------
+function render(s) {
+  const live = s.inputs_ok;
+  $('status').className = live ? 'live' : 'down';
+  $('status').textContent = live
+    ? (s.step ? `collecting: ${s.label}` : 'พร้อม — เลือกขั้นที่จะเก็บ')
+    : 'รอข้อมูลจากสองเครื่อง (กดปุ่มที่ตัวเครื่อง / ดู dashboard)';
+
+  const conv = (s.results.reference || s.results.bias || {}).convention_deg;
+  $('conv').textContent = conv === undefined ? 'quat↔acc —' : `quat↔acc ${deg(conv, 2)}`;
+  $('conv').className = conv !== undefined && conv > 20 ? 'bad' : '';
+
+  for (const step of STEPS) {
+    const el = $(`step-${step.key}`);
+    const done = !!s.ready[step.key];
+    const active = s.step === step.key;
+    const locked = step.needs.some((n) => !s.ready[n]);
+    el.className = 'step' + (done ? ' done' : '') + (active ? ' active' : '')
+                 + (locked ? ' locked' : '');
+    $(`badge-${step.key}`).className = 'badge';
+    $(`badge-${step.key}`).innerHTML = done
+      ? '<span class="ok">✓ เก็บแล้ว</span>'
+      : (locked ? '<span class="note">รอขั้นก่อนหน้า</span>' : '');
+
+    const btn = $(`go-${step.key}`);
+    btn.disabled = locked && !active;
+    btn.textContent = active ? 'หยุดและตรวจผล' : (done ? 'เก็บใหม่' : 'เริ่มเก็บ');
+    btn.className = 'btn ' + (active ? 'danger' : 'primary');
+    $(`hint-${step.key}`).textContent = locked
+      ? `ต้องทำ: ${step.needs.map((n) => STEPS.find((x) => x.key === n).title).join(', ')}`
+      : '';
+
+    const pct = active ? Math.round(s.progress * 100) : (done ? 100 : 0);
+    $(`bar-${step.key}`).style.width = pct + '%';
+    $(`bar-${step.key}`).style.background = done ? '#1a7f37' : '#0969da';
+
+    $(`live-${step.key}`).innerHTML = live ? liveFor(step.key, s) : '&nbsp;';
+    renderResult(step.key, s.results[step.key], s.ready[step.key]);
+    $(`msg-${step.key}`).textContent =
+      (s.message && s.message_step === step.key) ? s.message : '';
+
+    // timed steps finish themselves; the axis sweep is the user's call
+    if (active && !step.manual && s.progress >= 1
+        && autoStopFor !== `${step.key}:${s.elapsed_s}`) {
+      autoStopFor = `${step.key}:${s.elapsed_s}`;
+      fetch('/calib/stop').then(poll);
+    }
+  }
+
+  $('save').disabled = !s.complete;
+  $('apply').disabled = !s.profiles || !s.profiles.length;
+  renderProfiles(s.profiles || [], s.profile);
+}
+
+function liveFor(key, s) {
+  const l = s.live || {};
+  if (key === 'bias') {
+    const parts = [];
+    for (const n of ['2', '1']) {
+      if (!l[n]) continue;
+      parts.push(`unit_${n} <b>${l[n].gyro_dps.toFixed(2)}</b> °/s `
+        + (l[n].still ? '<span class="ok">นิ่ง</span>' : '<span class="bad">ยังขยับ</span>'));
+    }
+    return parts.join(' &nbsp; ') || '&nbsp;';
+  }
+  if (key === 'reference') {
+    return l.spread_deg === undefined ? '&nbsp;'
+      : `ท่ากระจาย <b>${l.spread_deg.toFixed(2)}</b>° `
+        + (l.spread_deg < 1.5 ? '<span class="ok">นิ่งดี</span>' : '<span class="warn">แกว่ง</span>');
+  }
+  if (key === 'axis') {
+    if (l.offset_deg === undefined) return '&nbsp;';
+    return `ตอนนี้ <b>${l.offset_deg.toFixed(0)}</b>° · กวาดได้มากสุด `
+      + `<b>${l.max_deg.toFixed(0)}</b>° `
+      + (l.max_deg >= 60 ? '<span class="ok">พอแล้ว</span>' : '<span class="warn">ต้อง ≥ 60°</span>');
+  }
+  if (key === 'verify') {
+    return l.return_deg === undefined ? '&nbsp;'
+      : `ห่างจากท่า 0° <b>${l.return_deg.toFixed(2)}</b>° `
+        + (l.return_deg <= 3 ? '<span class="ok">ผ่าน</span>' : '<span class="bad">เพี้ยน</span>');
+  }
+  return '&nbsp;';
+}
+
+function renderResult(key, r, done) {
+  const el = $(`result-${key}`);
+  if (!done || !r) { el.style.display = 'none'; return; }
+  el.style.display = 'block';
+  const rows = [];
+  if (key === 'bias') {
+    for (const n of ['2', '1']) {
+      const u = (r.units || {})[n];
+      if (!u) continue;
+      rows.push([`unit_${n} bias (รอบแกนดิ่ง)`, `${u.vertical_dps.toFixed(3)} °/s`]);
+      rows.push([`unit_${n} noise`, `${u.noise_dps.toFixed(3)} °/s`]);
+      rows.push([`unit_${n} |acc|`, `${u.acc_norm_g.toFixed(3)} g`]);
+    }
+    rows.push(['เวลาเก็บ', `${r.duration_s} s`]);
+  } else if (key === 'reference') {
+    rows.push(['ท่ากระจาย', `${r.spread_deg}°`]);
+    rows.push(['tilt ระหว่างสองเครื่อง', `${r.tilt_deg}°`]);
+  } else if (key === 'axis') {
+    rows.push(['แกนข้อต่อ', (r.axis || []).map((c) => c.toFixed(3)).join(', ')]);
+    rows.push(['scatter', `${r.scatter_deg}° (1–3 ดี, > 5 = strap หลวม)`]);
+    rows.push(['กวาดสูงสุด', `${r.max_deg}° × ${r.sweeps} รอบ`]);
+  } else if (key === 'verify') {
+    const verdict = r.pass ? '<span class="ok">ผ่าน</span>'
+                           : '<span class="bad">ไม่ผ่าน</span>';
+    rows.push(['วกกลับมาแล้วห่าง', r.return_error_deg + '° ' + verdict]);
+    if (r.implied_drift_dps !== undefined && r.implied_drift_dps !== null) {
+      rows.push(['drift ที่เหลือ', r.implied_drift_dps + ' °/s']);
+    }
+    rows.push(['gravity ระหว่างสองเครื่อง', r.gravity_deg + '°']);
+  }
+  el.innerHTML = '<table>' + rows.map(
+    ([k, v]) => `<tr><td>${k}</td><td><b>${v}</b></td></tr>`).join('') + '</table>';
+}
+
+function renderProfiles(list, applied) {
+  if (!list.length) {
+    $('profiles').innerHTML = '<div class="note">ยังไม่มีโปรไฟล์ที่บันทึกไว้</div>';
+    return;
+  }
+  $('profiles').innerHTML = '<table><tr><th>โปรไฟล์</th><th>บันทึกเมื่อ</th>'
+    + '<th>scatter</th><th>return error</th><th></th></tr>'
+    + list.map((p) => `<tr>
+        <td><b>${p.name}</b>${p.name === applied ? ' <span class="ok">(ใช้อยู่)</span>' : ''}</td>
+        <td>${p.saved || '—'}</td>
+        <td>${p.scatter_deg === null || p.scatter_deg === undefined ? '—' : p.scatter_deg + '°'}</td>
+        <td>${p.return_error_deg === undefined || p.return_error_deg === null
+              ? '—' : p.return_error_deg + '°'}</td>
+        <td><button class="btn small" data-apply="${p.name}" type="button">ใช้โปรไฟล์นี้</button></td>
+      </tr>`).join('') + '</table>';
+  for (const btn of $('profiles').querySelectorAll('[data-apply]')) {
+    btn.addEventListener('click', () => applyProfile(btn.dataset.apply));
+  }
+}
+
+// ---- save / apply --------------------------------------------------------
+function applyProfile(name) {
+  selectedProfile = name;
+  $('save-msg').textContent = `กำลังใช้ ${name}…`;
+  fetch('/calib/apply?profile=' + encodeURIComponent(name))
+    .then((r) => r.json())
+    .then((res) => {
+      $('save-msg').innerHTML = res.ok
+        ? `<span class="ok">ใช้ ${name} แล้ว</span> — bias ถูกล็อก, แกนข้อต่อถูกคืน, `
+          + `ตั้ง reference ใหม่ · <a href="/">ไปดูที่ dashboard</a>`
+        : `<span class="bad">${res.error || 'ไม่สำเร็จ'}</span>`;
+      poll();
+    })
+    .catch(() => { $('save-msg').textContent = 'apply ไม่สำเร็จ'; });
+}
+
+$('save').addEventListener('click', () => {
+  const name = ($('profile').value || '').trim();
+  if (!name) { $('save-msg').innerHTML = '<span class="bad">ใส่ชื่อโปรไฟล์ก่อน</span>'; return; }
+  fetch('/calib/save?profile=' + encodeURIComponent(name))
+    .then((r) => r.json())
+    .then((res) => {
+      $('save-msg').innerHTML = res.ok
+        ? `<span class="ok">บันทึก ${res.profile} แล้ว</span> → <code>${res.path}</code>`
+        : `<span class="bad">${res.error || 'ไม่สำเร็จ'}</span>`;
+      poll();
+    })
+    .catch(() => { $('save-msg').textContent = 'บันทึกไม่สำเร็จ'; });
+});
+
+$('apply').addEventListener('click', () => {
+  if (selectedProfile) { applyProfile(selectedProfile); return; }
+  const first = state && state.profiles && state.profiles[0];
+  if (first) applyProfile(first.name);
+});
+
+$('reset').addEventListener('click', () => {
+  if (!confirm('ล้างผลที่เก็บไว้ทั้งหมด (ไฟล์ที่บันทึกแล้วไม่หาย)?')) return;
+  autoStopFor = null;
+  fetch('/calib/reset').then(poll);
+});
+
+$('profile').addEventListener('input', () => {
+  try { localStorage.setItem('orphe.calib_profile', $('profile').value); } catch (e) {}
+});
+
+try {
+  const saved = localStorage.getItem('orphe.calib_profile');
+  if (saved) $('profile').value = saved;
+} catch (e) {}
+
+buildSteps();
+poll();
+setInterval(poll, 250);
+</script>
+</body>
+</html>

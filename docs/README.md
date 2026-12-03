@@ -4,6 +4,7 @@
 
 | ไฟล์ | เนื้อหา |
 |---|---|
+| [CALIBRATION.md](CALIBRATION.md) | **ฉบับคนใช้งาน**: calibrate 4 ขั้นทำยังไง, สี่กับดักของ quaternion แบบเทียบให้เห็น, yaw drift คืออะไร, ตัวเลขบน dashboard อ่านว่าอย่างไร, ตาราง "อาการ → สาเหตุ → ทำอะไร" |
 | [ACTIVE.md](ACTIVE.md) | **ภาพรวมของ `active/` ทั้งหมด**: แต่ละไฟล์ทำอะไร, data flow ของ dashboard, รันไทม์/task/endpoint, และหลักการของ **มุมระหว่างสองเครื่อง** (กับดัก 3 ข้อของ quaternion, yaw drift + การชดเชย, tare, เครื่องหมาย, ข้อจำกัด) |
 | [ORPHE_TWO_UNITS.md](ORPHE_TWO_UNITS.md) | ORPHE CORE 2 เครื่อง: mapping address/LR, อาการสแกนพลาด, service UUID ไม่ตรง, วิธีใช้ `active/connect_two_devices.py` |
 | [recording/README.md](recording/README.md) | การบันทึก session: แต่ละไฟล์คืออะไร, 3 นาฬิกา (`t_ms`/`host_ms`/`pts_s`), ซิงก์วิดีโอกับ IMU, ตัวเลขที่ต้องดูหลังอัด |

@@ -31,9 +31,11 @@ DATA_DIR = ACTIVE_DIR / "data"
 # Written at runtime, never committed (see .gitignore: active/data/).
 SESSION_ROOT = DATA_DIR / "recordings"            # takes
 DEVICE_CACHE = DATA_DIR / "orphe_devices.json"    # BLE scan cache
+CALIB_DIR = DATA_DIR / "calibration"              # one json per calibration profile
 
 # Served by live_dashboard.py. Editable without a restart - the page is read on
 # every request.
 PAGE_PATH = WEB_DIR / "dashboard.html"
 NOTES_PATH = WEB_DIR / "notes.html"
-COLUMNS_PATH = REPO_ROOT / "docs" / "recording" / "CSV_COLUMNS.md"
+DOCS_DIR = REPO_ROOT / "docs"
+COLUMNS_PATH = DOCS_DIR / "recording" / "CSV_COLUMNS.md"

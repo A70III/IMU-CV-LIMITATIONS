@@ -10,15 +10,19 @@ active/
 ├── camera.py               # 3. camera: AVFoundation preview, format, --list
 ├── record_session.py       # 4. headless: stream N seconds, resample to camera fps
 ├── relative_check.py       # 5. offline: mounting check between the two units
+├── calibration.py          # library: the 4-step calibration wizard (/calibrate)
 ├── recorder.py             # library: writes one take (CSV + raw packets + MP4)
 ├── sensor_bus.py           # library: fan-out of Orphe callbacks, sample decoding
 ├── angles.py               # library: relative orientation, joint axis, sign
 ├── paths.py                # library: where everything lives — the only file that
 │                           #          knows directory names (data/, web/, docs/)
 ├── tests/
-│   └── test_angles.py      # quaternion sign/order checks (no pytest needed)
+│   ├── test_angles.py      # quaternion sign/order checks (no pytest needed)
+│   ├── test_relative_state.py   # tare / drift / reconnect / sign
+│   └── test_calibration.py      # the wizard's accept/refuse rules
 ├── web/
 │   ├── dashboard.html      # the page (served fresh on every request)
+│   ├── calibrate.html      # /calibrate — the calibration wizard
 │   └── notes.html          # /notes — limitations, flags, endpoints (Thai)
 └── data/                   # runtime state, gitignored
     ├── orphe_devices.json  # BLE scan cache (registry in code is the truth)
@@ -66,6 +70,7 @@ limitations that cost real debugging time are in `web/notes.html` (`/notes`).
 | offline resample grid | `record_session.py` |
 | relative angle / joint axis / flexion sign | `angles.py` |
 | mounting check numbers (offline) | `relative_check.py` |
+| calibration wizard (steps, validation, profile file) | `calibration.py` |
 | callback fan-out for a new consumer | `sensor_bus.py` |
 | where a file goes (dirs, take root, pages) | `paths.py` |
 
