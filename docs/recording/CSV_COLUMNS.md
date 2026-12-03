@@ -201,7 +201,8 @@ numbers. The end marker also gives you the drift over the whole take.
 | `started`, `duration_s` | wall-clock start, length of the take |
 | `host`, `python`, `git_rev` | reproducibility |
 | `units[]` | per unit: `label`, `address`, `lr`, `battery`, `acc_range_g`, `gyro_range_dps`, `samples`, `measured_hz`, `duration_s`, `grid_rows`, `grid_expected`, `grid_coverage_pct`, `grid_clipped`, `packet_loss_events`, `packet_loss_samples`, `serial_gaps`, `reconnects` |
-| `video` | `width`, `height`, `frames`, `writer_skips`, `append_failures`, `duration_s`, **`verified_duration_s`** (read back from the file — if this is 0 the file is broken even if the frame count looks fine), `measured_fps`, `bytes`, `copy_mode`, `error` |
+| `video` | `width`, `height`, `frames`, `writer_skips`, `append_failures`, `duration_s`, **`verified_duration_s`** (read back from the file — if this is 0 the file is broken even if the frame count looks fine), `measured_fps`, `bytes`, `copy_mode`, `error`. **`null` = sensor-only take** (no camera at start, or it was not at 1080p60): `sensors/`, `relative.csv` and `sync/` are complete as usual and `video/` does not exist |
+| `sensor_only` | `true` when the take was opened without a camera (see `video`); the reason is in `warning` |
 | `markers` | same content as `sync/markers.json` |
 | `relative` | `file`, `rows`, `ok_rows`, `stale_rows`, `measured_hz`, `duration_s`, `max_skew_ms`, `units` (which number is proximal/distal), `columns` |
 | `columns` | the exact header lists that were used (schema of this take) |

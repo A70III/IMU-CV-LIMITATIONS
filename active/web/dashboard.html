@@ -640,8 +640,11 @@ function renderRecord(rec) {
     });
     const v = rec.video || {};
     const rel = rec.relative || {};
+    const vid = rec.video
+      ? `video ${v.frames ?? 0}f ${v.measured_fps ?? 0}fps`
+      : 'video: none (sensor-only)';
     showRec(`● ${rec.name} · ${rec.elapsed_s.toFixed(1)}s · ${parts.join(' · ')}`
-      + ` · video ${v.frames ?? 0}f ${v.measured_fps ?? 0}fps`
+      + ` · ${vid}`
       + ` · relative ${rel.rows ?? 0} rows (${rel.ok_rows ?? 0} ok)`
       + (rec.warning ? ` · ! ${rec.warning}` : '')
       + (rec.error ? ` · ! ${rec.error}` : ''), !rec.error);
@@ -688,10 +691,12 @@ recStop.addEventListener('click', () => {
         + `(${u.measured_hz} Hz) · grid ${u.grid_rows}/${u.grid_expected} `
         + `(${u.grid_coverage_pct}%) · loss ${u.packet_loss_events} event(s)`);
       const v = s.video || {};
-      if (v.frames !== undefined) {
+      if (s.video) {
         lines.push(`video: ${v.frames} frames ${v.width}x${v.height} `
           + `${v.measured_fps} fps · ${((v.bytes || 0) / 1e6).toFixed(0)} MB`
           + (v.error ? ` · ! ${v.error}` : ''));
+      } else {
+        lines.push('video: ไม่มี (sensor-only take)');
       }
       const r = s.relative || {};
       if (r.rows !== undefined) {

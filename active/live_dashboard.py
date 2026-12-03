@@ -41,11 +41,13 @@ ID, phone nearby and awake).
 Recording
 ---------
 The two buttons in the top bar open and close a take: IMU CSVs, the raw BLE
-payloads and a 1080p60 H.264 video, all in one folder named after the session
-field (`recorder.py` documents the layout). A take needs the camera at
-1920x1080 - without it the page refuses to start rather than write half a
-dataset. While a take is open, BLE scanning is disabled because an active scan
-drags the camera from 60 fps down to ~32.
+payloads, the `relative.csv` angle file and - **when the camera is ready** - a
+1080p60 H.264 video, all in one folder named after the session field
+(`recorder.py` documents the layout). The IMU is the measurement, the video is
+context: a camera that is closed, asleep or not at 1080p60 no longer blocks the
+take, it just leaves `video/` empty and says so in `meta.json` and on the page
+(`camera_for_take`). While a take is open, BLE scanning is disabled because an
+active scan drags the camera from 60 fps down to ~32.
 
 Design notes
 ------------
@@ -552,7 +554,10 @@ class RelativeState:
         ages = {}
         for name, unit in ((PROXIMAL_UNIT, prox), (DISTAL_UNIT, dist)):
             if unit is not None and unit["quat_age_s"] is not None:
-                ages[name] = round(unit["quat_age_s"] * 1e3, 1)
+                # str keys, like every other per-unit dict in this block: the CSV
+                # writer and json.dumps both look them up by string, and an int key
+                # that silently misses is how the age columns came out empty.
+                ages[str(name)] = round(unit["quat_age_s"] * 1e3, 1)
         block["ages_ms"] = ages
         for number, unit in ((PROXIMAL_UNIT, prox), (DISTAL_UNIT, dist)):
             if unit is None:
@@ -1109,31 +1114,44 @@ async def sync_marker(rec, blinks=3, period=0.35):
         await asyncio.sleep(period)
 
 
+def camera_for_take(cam):
+    """Whether this take gets video, and why not.
+
+    A take is IMU first: the units are the measurement, the video is context. A
+    camera that is closed, absent, asleep or below 1080p60 therefore does **not**
+    block the take - it only means no video goes into it, and both the page and
+    `meta.json` say so in words. Refusing the whole take because a phone was asleep
+    threw away the data that was actually being measured.
+
+    Returns `(include_camera, warnings)`. The one case that keeps a *streaming*
+    camera out is a rate below 75% of the target: a "1080p60" file that is really
+    33 fps is the silent dataset damage this file keeps guarding against (a BLE
+    scan is what drags it down).
+    """
+    if cam is None:
+        return False, ["camera disabled (--no-camera) - sensor-only take"]
+    if not cam["ok"]:
+        why = cam.get("error") or cam.get("hint") or "no frames"
+        return False, [f"camera not ready ({why}) - sensor-only take"]
+    if cam["width"] < 1920 or cam["height"] < 1080:
+        return False, [f"camera is {cam['width']}x{cam['height']}, not 1920x1080 "
+                       "- sensor-only take"]
+    if cam["fps"] and cam["fps"] < cam["target_fps"] * 0.75:
+        return False, [f"camera at {cam['fps']:.0f} fps (target "
+                       f"{cam['target_fps']}) - sensor-only take"]
+    return True, []
+
+
 async def start_recording(name="", note="", hz=None):
-    """Open a take. Refuses to start when the data would be unusable."""
+    """Open a take: IMU always, video when the camera is actually ready."""
     global RECORDER
     if recording():
         return {"ok": False, "error": "already recording"}
     if HUB is None:
         return {"ok": False, "error": "server not ready"}
-    if CAMERA is None:
-        return {"ok": False, "error": "camera disabled (--no-camera): a take needs video"}
-    cam = CAMERA.status()
-    if not cam["ok"]:
-        return {"ok": False,
-                "error": f"camera not ready: "
-                         f"{cam['error'] or cam.get('hint') or 'no frames'}"}
-    if cam["width"] < 1920 or cam["height"] < 1080:
-        return {"ok": False,
-                "error": f"camera is {cam['width']}x{cam['height']}; a take needs 1920x1080"}
-    # A BLE scan drags the Continuity Camera from 60 to ~32 fps, and it does not
-    # always climb back on its own: recording a 33 fps "60 fps" take is exactly
-    # the kind of silent dataset damage this gate exists for.
-    if cam["fps"] and cam["fps"] < cam["target_fps"] * 0.75:
-        return {"ok": False,
-                "error": f"camera is at {cam['fps']:.0f} fps (target "
-                         f"{cam['target_fps']}): press reconnect on the camera card, "
-                         "wait for 60 fps, then start the take"}
+
+    cam = CAMERA.status() if CAMERA is not None else None
+    video, warnings = camera_for_take(cam)
 
     units = {}
     for address in HUB.orphes:
@@ -1144,10 +1162,9 @@ async def start_recording(name="", note="", hz=None):
     if not units:
         return {"ok": False, "error": "no sensor unit has device information yet"}
 
-    warnings = []
     if EXPECTED_UNITS and len(units) < EXPECTED_UNITS:
         warnings.append(f"only {len(units)}/{EXPECTED_UNITS} unit(s) connected")
-    if cam["fps"] and cam["fps"] < cam["target_fps"] - 6:
+    if video and cam["fps"] and cam["fps"] < cam["target_fps"] - 6:
         warnings.append(f"camera measured {cam['fps']:.0f} fps, target {cam['target_fps']}")
 
     rec = SessionRecorder(root=RECORD_ROOT, hz=hz or NOMINAL_HZ,
@@ -1155,12 +1172,13 @@ async def start_recording(name="", note="", hz=None):
                           max_seconds=HUB.args.max_seconds, note=note)
     rec.warning = "; ".join(warnings) or None
     try:
-        rec.start(units, camera=CAMERA, name=name)
+        rec.start(units, camera=CAMERA if video else None, name=name)
     except Exception as exc:
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
     RECORDER = rec
     print(f"\n  record -> {rec.dir}  ({rec.hz:g} Hz grid, {len(units)} unit(s), "
-          f"hex={'on' if rec.hex_packets else 'off'})")
+          f"hex={'on' if rec.hex_packets else 'off'}, "
+          f"video={'on' if video else 'OFF (sensor-only)'})")
     if rec.warning:
         print(f"  ! {rec.warning}")
     print("  relative.csv is being written at 10 Hz (offset/total/axis/bias)")
@@ -1186,6 +1204,8 @@ async def stop_recording():
               f"{video.get('width')}x{video.get('height')} "
               f"{video.get('measured_fps')} fps, {video.get('bytes', 0) / 1e6:.0f} MB, "
               f"duration {video.get('verified_duration_s')} s")
+    else:
+        print("    video: none (sensor-only take)")
         if video.get("error"):
             print(f"    ! video: {video['error']}")
     rel = status.get("relative") or {}

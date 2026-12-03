@@ -99,6 +99,9 @@ class RelativeCsvTest(unittest.TestCase):
             self.assertIn(key, self.block, f"relative block lost {key!r}")
         self.assertEqual(self.block["numbers"], {"proximal": PROX, "distal": DIST})
         self.assertEqual(sorted(self.block["quat_t"]), sorted([str(PROX), str(DIST)]))
+        # per-unit dicts are keyed by *string* everywhere; an int key looks fine in
+        # Python and silently empties the CSV column (this bug happened)
+        self.assertEqual(sorted(self.block["ages_ms"]), sorted([str(PROX), str(DIST)]))
 
     def test_json_snapshot_keeps_the_tuples_out(self):
         snap = D.RELATIVE.snapshot()
@@ -135,6 +138,10 @@ class RelativeCsvTest(unittest.TestCase):
         self.assertAlmostEqual(float(row["qz_d"]), self.block["quat_d"][3], places=5)
         # the two samples were taken microseconds apart by the fake store
         self.assertLess(abs(float(row["skew_ms"])), 20.0)
+        # both ages present: the staleness evidence a reader needs
+        self.assertNotEqual(row["age_p_ms"], "")
+        self.assertNotEqual(row["age_d_ms"], "")
+        self.assertLess(float(row["age_p_ms"]), 500.0)
         self.assertLess(abs(float(row["quat_host_ms_p"])), 2000.0)
 
     def test_missing_numbers_are_empty_cells_not_zero(self):

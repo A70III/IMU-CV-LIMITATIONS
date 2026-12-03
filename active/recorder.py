@@ -509,7 +509,6 @@ class RelativeSink:
 
 class SessionRecorder:
     """Owns one recording: the folder, the sinks, the video and meta.json."""
-
     def __init__(self, root=SESSION_ROOT, hz=200.0, hex_packets=True,
                  max_seconds=0.0, note=""):
         self.root = Path(root)
@@ -529,6 +528,7 @@ class SessionRecorder:
         self.camera = None
         self.relative = None
         self.video_stats = None
+        self.sensor_only = None
         self.error = None
         self._unit_info = {}
         self._relative_stats = None
@@ -551,9 +551,11 @@ class SessionRecorder:
             self.dir = self.root / f"{self.name}_{stamp}_{suffix}"
             suffix += 1
         sensors_dir = self.dir / "sensors"
-        (self.dir / "video").mkdir(parents=True, exist_ok=True)
         sensors_dir.mkdir(parents=True, exist_ok=True)
         (self.dir / "sync").mkdir(parents=True, exist_ok=True)
+        if camera is not None:
+            # no camera, no empty folder pretending one was expected
+            (self.dir / "video").mkdir(parents=True, exist_ok=True)
 
         self.t0 = time.monotonic()
         self.started_monotonic = self.t0
@@ -563,6 +565,9 @@ class SessionRecorder:
         self.markers = []
         self.video_stats = None
         self._unit_info = units
+        # "video": null in meta.json means this take is sensor-only - a fact the
+        # reader needs, not something to infer from an empty folder.
+        self.sensor_only = camera is None
 
         for address, meta in units.items():
             self._open_unit(address, meta)
@@ -666,6 +671,7 @@ class SessionRecorder:
             "hex": self.hex_packets,
             "units": units,
             "video": self.video_stats,
+            "sensor_only": self.sensor_only,
             "relative": relative_stats,
             "error": self.error,
             "warning": self.warning,
@@ -741,6 +747,7 @@ class SessionRecorder:
             "git_rev": git_rev(),
             "units": [sink.stats(wall_s) for sink in self.sinks.values()],
             "video": self.video_stats if complete else None,
+            "sensor_only": self.sensor_only,
             "relative": (self.relative.stats() if self.relative is not None
                          else self._relative_stats),
             "markers": self.markers,

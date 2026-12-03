@@ -77,7 +77,7 @@
 - `meta.json → units[].measured_hz` ≈ 200 (ถ้าต่ำกว่านี้มาก = ลิงก์หลุด/สัญญาณไม่ดี)
 - `grid_coverage_pct` ≈ 100 (กริดได้ครบตาม `hz` ที่ตั้งไว้ไหม)
 - `packet_loss_events` / `serial_gaps` = ลำดับที่ขาดหาย
-- `video.verified_duration_s` **ต้องมากกว่า 0** และใกล้ความยาวที่อัด (ถ้า 0 → ไฟล์วิดีโอใช้ไม่ได้ ต้องอัดใหม่)
+- `video.verified_duration_s` **ต้องมากกว่า 0** และใกล้ความยาวที่อัด (ถ้า 0 → ไฟล์วิดีโอใช้ไม่ได้ ต้องอัดใหม่) — ใช้กับเทคที่มีวิดีโอ; ถ้า `meta.json → video` เป็น `null` แปลว่าเป็นเทค sensor-only ตามที่ตั้งใจ (`sensor_only: true`)
 - `video.measured_fps` ควรใกล้ 60
 - `relative.csv → rows` ≈ `elapsed_s × 10` และ `ok_rows` ควรเกือบเท่า `rows`
   (ถ้า `stale_rows` สูง = มีช่วงที่ sample ของเครื่องหนึ่งเก่าเกิน 1.5 s)
